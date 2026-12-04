@@ -1,0 +1,99 @@
+import pytest
+import os
+import sys
+
+current_dir = os.path.dirname(os.path.abspath(__file__))
+parent_dir = os.path.abspath(os.path.join(current_dir, "..", ".."))
+if parent_dir not in sys.path:
+    sys.path.insert(0, parent_dir)
+
+from awards_cohost.core.show_state_machine import ShowStateMachine, ShowPhase
+from awards_cohost.core.manifest_parser import load_manifest
+from awards_cohost.core.arm_controller import ArmController
+from awards_cohost.core.audio_player import AudioPlayer
+
+def test_state_machine_progression(tmp_path):
+    yaml_content = """
+show_title: "Test Show"
+presenter_name: "Host"
+cohost_name: "JetArm"
+awards:
+  - id: 1
+    category: "Superstar"
+    department: "Sales"
+    intro: "Top seller."
+    suspense_phrase: "And the winner is..."
+    winner: "Bob Smith"
+    outro: "Congrats Bob!"
+    intro_gesture: "LOOK_AUDIENCE"
+    suspense_gesture: "DRUMROLL_TAP"
+    reveal_gesture: "POINT_SCREEN"
+    outro_gesture: "CLAP_APPLAUSE"
+"""
+    p = tmp_path / "show.yaml"
+    p.write_text(yaml_content)
+    manifest = load_manifest(str(p))
+    arm = ArmController(dry_run=True)
+    audio = AudioPlayer(cache_dir=str(tmp_path), mock_audio=True)
+    sm = ShowStateMachine(manifest=manifest, arm=arm, audio=audio)
+
+    assert sm.current_phase == ShowPhase.IDLE
+    assert sm.current_award_index == 0
+
+    # Cue 1: Introduces Award 1
+    sm.trigger_advance()
+    assert sm.current_phase == ShowPhase.INTRO
+    assert arm.current_gesture == "LOOK_AUDIENCE"
+
+    # Cue 2: Drumroll / Suspense
+    sm.trigger_advance()
+    assert sm.current_phase == ShowPhase.SUSPENSE
+    assert arm.current_gesture == "DRUMROLL_TAP"
+
+    # Cue 3: Reveal Winner
+    sm.trigger_advance()
+    assert sm.current_phase == ShowPhase.REVEAL
+    assert arm.current_gesture == "POINT_SCREEN"
+
+    # Cue 4: Celebrate / Outro
+    sm.trigger_advance()
+    assert sm.current_phase == ShowPhase.OUTRO
+    assert arm.current_gesture == "CLAP_APPLAUSE"
+
+    # Cue 5: End of Show (since only 1 award)
+    sm.trigger_advance()
+    assert sm.current_phase == ShowPhase.FINISHED
+
+def test_state_machine_multiple_awards(tmp_path):
+    config_path = os.path.abspath(os.path.join(current_dir, "..", "config", "awards_show.yaml"))
+    manifest = load_manifest(config_path)
+    assert len(manifest.awards) == 3
+    
+    arm = ArmController(dry_run=True)
+    audio = AudioPlayer(cache_dir=str(tmp_path), mock_audio=True)
+    sm = ShowStateMachine(manifest=manifest, arm=arm, audio=audio)
+
+    # Award 1
+    sm.trigger_advance() # INTRO
+    assert sm.current_award_index == 0
+    sm.trigger_advance() # SUSPENSE
+    sm.trigger_advance() # REVEAL
+    sm.trigger_advance() # OUTRO
+    
+    # Next Cue moves to Award 2 INTRO
+    sm.trigger_advance()
+    assert sm.current_award_index == 1
+    assert sm.current_phase == ShowPhase.INTRO
+
+def test_state_machine_emergency_reset(tmp_path):
+    config_path = os.path.abspath(os.path.join(current_dir, "..", "config", "awards_show.yaml"))
+    manifest = load_manifest(config_path)
+    arm = ArmController(dry_run=True)
+    audio = AudioPlayer(cache_dir=str(tmp_path), mock_audio=True)
+    sm = ShowStateMachine(manifest=manifest, arm=arm, audio=audio)
+
+    sm.trigger_advance()
+    assert sm.current_phase == ShowPhase.INTRO
+    sm.emergency_reset()
+    assert sm.current_phase == ShowPhase.IDLE
+    assert arm.current_gesture == "IDLE_ATTENTIVE"

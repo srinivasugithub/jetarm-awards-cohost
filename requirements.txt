@@ -1,0 +1,10 @@
+# Core dependencies for JetArm Awards Ceremony Co-Host
+pyyaml>=6.0
+pygame>=2.5.0
+edge-tts>=6.1.0
+
+# Optional cloud TTS
+# openai>=1.0.0
+
+# Development and testing
+pytest>=7.0.0
