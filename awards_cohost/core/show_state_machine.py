@@ -1,15 +1,17 @@
 from __future__ import annotations
-import os
-import time
 import logging
+import os
+import threading
+import time
 from enum import Enum, auto
 from typing import Optional
 
-from awards_cohost.core.manifest_parser import AwardsShowManifest, AwardItem
 from awards_cohost.core.arm_controller import ArmController
 from awards_cohost.core.audio_player import AudioPlayer
+from awards_cohost.core.manifest_parser import AwardItem, AwardsShowManifest
 
 logger = logging.getLogger("ShowStateMachine")
+
 
 class ShowPhase(Enum):
     IDLE = auto()
@@ -18,6 +20,7 @@ class ShowPhase(Enum):
     REVEAL = auto()
     OUTRO = auto()
     FINISHED = auto()
+
 
 class ShowStateMachine:
     """
@@ -31,16 +34,20 @@ class ShowStateMachine:
         arm: ArmController,
         audio: AudioPlayer,
         audio_cache_dir: str = "audio_cache",
+        concurrent_motion: bool = True,
+        debounce_sec: float = 0.0,
     ):
         self.manifest = manifest
         self.arm = arm
         self.audio = audio
         self.audio_cache_dir = os.path.abspath(audio_cache_dir)
-        
+        self.concurrent_motion = concurrent_motion
+        self.debounce_sec = debounce_sec
+
         self.current_award_index: int = 0
         self.current_phase: ShowPhase = ShowPhase.IDLE
         self._last_trigger_time: float = 0.0
-        self.debounce_sec: float = 0.4  # Prevents rapid clicker bounce
+        self._action_threads: list[threading.Thread] = []
 
     @property
     def current_award(self) -> Optional[AwardItem]:
@@ -48,12 +55,12 @@ class ShowStateMachine:
             return self.manifest.awards[self.current_award_index]
         return None
 
-    def trigger_advance(self) -> ShowPhase:
+    def trigger_advance(self, force: bool = False) -> ShowPhase:
         """
         Advances the show to the next phase on presenter cue (e.g. clicker press).
         """
         now = time.time()
-        if now - self._last_trigger_time < self.debounce_sec:
+        if not force and self.debounce_sec > 0 and (now - self._last_trigger_time < self.debounce_sec):
             logger.debug("Clicker bounce ignored (debounced).")
             return self.current_phase
         self._last_trigger_time = now
@@ -81,45 +88,45 @@ class ShowStateMachine:
         return self.current_phase
 
     def _transition_to(self, phase: ShowPhase) -> None:
-        """Executes actions associated with entering a new show phase."""
+        """Executes coordinated speech and gesture actions for each phase."""
         self.current_phase = phase
         award = self.current_award
 
         if not award and phase != ShowPhase.FINISHED:
             return
 
+        def _dispatch(gesture_name: str, cue_key: str, text: str, sfx: Optional[str] = None):
+            if self.concurrent_motion:
+                t = threading.Thread(target=self.arm.play_gesture, args=(gesture_name,), daemon=True)
+                t.start()
+                self._action_threads.append(t)
+            else:
+                self.arm.play_gesture(gesture_name)
+
+            self.audio.play_cue(cue_key, text, sfx=sfx, blocking=False)
+
         if phase == ShowPhase.INTRO:
             logger.info(f"\n=== [AWARD #{award.id}: {award.category}] ===")
             logger.info(f"Department: {award.department}")
-            self.arm.play_gesture(award.intro_gesture)
-            self._play_segment(f"award_{award.id}_intro", award.intro)
+            _dispatch(award.intro_gesture, f"award_{award.id}_intro", award.spoken_intro)
 
         elif phase == ShowPhase.SUSPENSE:
             logger.info(f"Suspense: '{award.suspense_phrase}'")
-            self.arm.play_gesture(award.suspense_gesture)
-            self._play_segment(f"award_{award.id}_suspense", award.suspense_phrase)
+            _dispatch(award.suspense_gesture, f"award_{award.id}_suspense", award.suspense_phrase, sfx="drumroll")
 
         elif phase == ShowPhase.REVEAL:
             logger.info(f"🎉 WINNER REVEAL: {award.winner}!")
-            self.arm.play_gesture(award.reveal_gesture)
-            self._play_segment(f"award_{award.id}_reveal", f"{award.winner}!")
+            reveal_text = f"The winner is {award.winner}!"
+            _dispatch(award.reveal_gesture, f"award_{award.id}_reveal", reveal_text, sfx="fanfare")
 
         elif phase == ShowPhase.OUTRO:
             logger.info(f"Outro: '{award.outro}'")
-            self.arm.play_gesture(award.outro_gesture)
-            self._play_segment(f"award_{award.id}_outro", award.outro)
+            _dispatch(award.outro_gesture, f"award_{award.id}_outro", award.outro, sfx="applause")
 
         elif phase == ShowPhase.FINISHED:
             logger.info("\n🎉 AWARDS SHOW CONCLUDED! JetArm taking final bow.")
-            self.arm.play_gesture("GENTLE_BOW")
-
-    def _play_segment(self, cue_key: str, fallback_text: str) -> None:
-        """Plays cached WAV audio if available, or falls back to text simulation."""
-        wav_path = os.path.join(self.audio_cache_dir, f"{cue_key}.wav")
-        if os.path.exists(wav_path):
-            self.audio.play_file(wav_path, blocking=False)
-        else:
-            self.audio.play_text_mock(fallback_text)
+            closing = f"Thank you everyone from {self.manifest.show_title}! Congratulations to all our winners!"
+            _dispatch("GENTLE_BOW", "show_conclusion", closing, sfx="applause")
 
     def emergency_reset(self) -> None:
         """Halts audio and resets arm to neutral pose."""

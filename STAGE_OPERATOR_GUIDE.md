@@ -10,7 +10,7 @@ This is the all-in-one operator manual for running the **Hiwonder JetArm 6-DOF R
 3. [Step 1: How to Feed Your Script & Winners](#3-step-1-how-to-feed-your-script--winners)
 4. [Step 2: Pre-Generate the Audio (Offline Mode)](#4-step-2-pre-generate-the-audio-offline-mode)
 5. [Step 3: Rehearse on Your Laptop (Dry-Run Mode)](#5-step-3-rehearse-on-your-laptop-dry-run-mode)
-6. [Step 4: Live Stage Setup & Connections](#6-step-4-live-stage-setup--connections)
+6. [Step 4: Connecting & Launching on JetArm Hardware](#6-step-4-connecting--launching-on-jetarm-hardware-jetson-orin-nano)
 7. [Step 5: Running Live on Stage](#7-step-5-running-live-on-stage)
 8. [Emergency Controls & Troubleshooting](#8-emergency-controls--troubleshooting)
 
@@ -32,13 +32,12 @@ During each award, the JetArm acts as your physical co-host alongside the human 
 
 ## 2. Quick Reference: What to Click & Press
 
-Whether you are using a wireless USB presentation remote (clicker) or a laptop keyboard, the controls are identical:
+These controls apply to keyboard rehearsal and live operation. Voice-only laptop rehearsal plays one full award per **“next award”** command; press **Ctrl+C** to exit.
 
 | Action | Presentation Clicker | Laptop Keyboard | What Happens on Stage |
 | :--- | :--- | :--- | :--- |
-| **Advance Cue** | **Forward / Right Arrow / PageDown** | **`Spacebar`** or **`Enter`** | Steps to the next phase (Intro $\rightarrow$ Drumroll $\rightarrow$ Winner $\rightarrow$ Celebrate $\rightarrow$ Next Award). |
-| **Replay Award** | (Assigned button if programmable) | **`R`** | Restarts the current award from the beginning. |
-| **Emergency Stop** | (Blackout / Blank button) | **`Q`** or **`Esc`** | **Instantly silences all audio** and moves the arm to safe neutral park posture. |
+| **Advance Cue** | **Forward / Right Arrow / PageDown** | **`Spacebar`** or **`Enter`** | Advances one cue. Test the clicker in the focused show terminal before the event. |
+| **Stop Show** | Use the keyboard | **`Q`** or **`Esc`** | Requests a software stop. This is not a hardware emergency stop. |
 
 ---
 
@@ -49,10 +48,17 @@ All script content, inside jokes, department names, and winners are stored in on
 
 Open this file in any text editor and fill in your awards:
 
+- Add or reorder entries under `awards:` in the order you want them announced. Give each entry a unique numeric `id` and keep the YAML indentation shown below.
+- Set `cohost_intro` for the first **“introduces”** command and `cohost_intro_repeat` for later requests. Say **“introduces”** at a voice prompt, including between awards. This does not advance the awards, and **“next award”** never plays either introduction automatically. Leave `cohost_intro` blank to disable introductions, or leave `cohost_intro_repeat` blank for a one-time welcome.
+- Update `category` for both the display and speech: in the Piper recordings, JetArm says “Award category: [name]”, pauses for two seconds, then reads the award's `intro`. Update `department` for the display. Edit `intro`, `suspense_phrase`, `winner`, and `outro` for the rest of the spoken lines. If you change the winner, also check whether the old name is still in `outro`.
+- Save the file, stop any running rehearsal with **Ctrl+C**, and regenerate the Piper audio in Step 2. The show plays cached recordings; saving the YAML alone does not update the speech.
+
 ```yaml
 show_title: "Annual Department & Fun Awards 2026"
 presenter_name: "Host"
 cohost_name: "JetArm"
+cohost_intro: "Hello, everyone! I'm JetArm, your robotic co-host. Let's get started with our first award!"
+cohost_intro_repeat: "I'm JetArm, your robotic co-host."
 
 awards:
   - id: 1
@@ -106,17 +112,20 @@ You can choose which gesture matches each moment in the YAML file:
 
 ## 4. Step 2: Pre-Generate the Audio (Offline Mode)
 
-Run this script **before the event** while you have internet access. It converts all your text into high-quality `.wav` audio files cached on disk. Once generated, **no internet or cloud API is needed on stage**.
+Run this from the project folder after every script edit. It uses the installed Piper Lessac model offline and generates WAV files at the slower rehearsal pace. Keep the cache outside `/tmp` so it can be reused after a WSL restart.
 
 ```bash
-# Option A: Offline Fast Mock Audio (for immediate testing without waiting):
-python3 awards_cohost/scripts/prepare_show_audio.py --mock
-
-# Option B: Studio-Quality Neural Voice (Recommended for the actual show):
-python3 awards_cohost/scripts/prepare_show_audio.py --voice en-US-ChristopherNeural
+cd ~/AI/jetarm-awards-cohost
+VOICE_DIR="$HOME/jetarm-voice-test"
+python3 -m awards_cohost.scripts.prepare_show_audio \
+  --piper-model "$VOICE_DIR/en_US-lessac-medium.onnx" \
+  --piper-python "$VOICE_DIR/.venv/bin/python" \
+  --output-dir "$VOICE_DIR/award-audio"
 ```
 
-*All generated audio is safely stored in `awards_cohost/audio_cache/`.*
+Wait for `Audio pre-generation complete!` before starting the show. This assumes the Piper virtual environment, the `.onnx` model, and its matching `.onnx.json` file are already in place. Do not use `--mock` to preview speech; it generates beeps.
+
+Each award ID gets four WAVs. For example, ID `1` uses `award_1_intro.wav`, `award_1_suspense.wav`, `award_1_reveal.wav`, and `award_1_outro.wav`. If a clip is missing, rerun this step and use the same directory for `--audio-dir` when launching.
 
 ---
 
@@ -124,103 +133,93 @@ python3 awards_cohost/scripts/prepare_show_audio.py --voice en-US-ChristopherNeu
 
 You can rehearse right now on your computer without plugging in the robotic arm:
 
-### A. Interactive Clicker Rehearsal
-Run:
+Speech plays through the system's default audio output. `--pulse-source default` selects the default **microphone** on WSLg; it does not change the speaker output.
+
+### A. Voice-Only Rehearsal on WSL
+
+The Python environment below must have `vosk` and `PyYAML` installed, and `vosk-model-small-en-us-0.15` must be unpacked inside `~/jetarm-voice-test`. The WSLg command uses FFmpeg with PulseAudio support rather than `sounddevice`. Run from the project folder:
+
 ```bash
-python3 run_show.py --dry-run
+./start_voice_show.sh
 ```
-* **What you see:** A stage HUD display with the current category, department, and winner name.
-* **What you do:** Press **`Enter`** or **`Spacebar`** to trigger each speech line and gesture transition.
 
-### B. Automated Rehearsal Walkthrough
-Run:
+- When prompted, say **“next award”** once. The laptop plays the entire award, then listens again. After the last award, it stays open but will not repeat completed awards.
+- Say **“report the awards category”** to hear the category names in script order without replaying the awards or revealing winners. Say **“stop”** at a prompt, or press **Ctrl+C** at any time to exit.
+- To hear a winner again, say **“repeat winner of The Midnight Bug Hunter”** or **“can you please say the winner of The Midnight Bug Hunter awards category.”** Substitute any category from your YAML. This plays only the winner clip for an award already announced, without advancing the show.
+- If the microphone times out, confirm the Windows **Sound → Input** meter moves. In WSL, run `timeout 8s ffmpeg -hide_banner -sources pulse`; if it lists a microphone, pass its exact name instead of `default`. If no microphone appears, use keyboard rehearsal while troubleshooting WSL audio.
+- On native Linux, install `sounddevice` in the same environment and run the Python command from `start_voice_show.sh` without `--pulse-source default`. If needed, list inputs with `"$HOME/jetarm-voice-test/.venv/bin/python" -m sounddevice` and select one with `--mic-device NUMBER`.
+- Voice-only rehearsal does not connect to the arm. Do not add `--live` or `--hardware`.
+
+### B. Keyboard Rehearsal (No Microphone Required)
+
 ```bash
-python3 run_show.py --dry-run --auto-advance --rehearse-delay 1.0
-```
-* This walks through the entire ceremony automatically so you can listen to all voice lines and verify timings end-to-end.
-
----
-
-## 6. Step 4: Connecting the Arm Hardware to Your Laptop
-
-### Important: `--dry-run` vs. `--hardware`
-* **`--dry-run` (Rehearsal Only):** The physical arm **will NOT move**. It displays gestures on your laptop screen and plays audio so you can practice timing safely without hardware plugged in.
-* **`--hardware` (Live Movement):** Transmits real movement packets to the 6-DOF bus servos. Use this when connected to the arm!
-
----
-
-### Hardware Connection Architecture
-
-```
-METHOD A: Direct USB Cable (Laptop runs the show, Arm follows via USB)
-┌──────────────────────┐         USB Cable         ┌────────────────────────┐
-│    Your Laptop       │──────────────────────────▶│  JetArm STM32 Board   │
-│ run_show.py --hardw. │   (/dev/ttyUSB0 or COM)   │ (Moves the bus servos) │
-└──────────────────────┘                           └────────────────────────┘
-
-METHOD B: Over Wi-Fi / SSH (Jetson onboard the Arm runs the show)
-┌──────────────────────┐         Wi-Fi / SSH       ┌────────────────────────┐
-│    Your Laptop       │ - - - - - - - - - - - - -▶│  NVIDIA Jetson Board   │
-│ (Press clicker cues) │     (192.168.149.1)       │ (Onboard the Arm Base) │
-└──────────────────────┘                           └────────────────────────┘
+python3 run_show.py --dry-run --audio-dir "$HOME/jetarm-voice-test/award-audio"
 ```
 
----
-
-### Method A: Direct USB Cable (Easiest from Laptop)
-In this setup, your laptop runs the show runner script and controls the arm directly through a USB cable.
-
-1. **Power the Arm:** Plug the **12V / 5A DC power adapter** into the JetArm’s STM32 base board.
-2. **Connect the USB Cable:** Plug a standard USB data cable from your laptop into the **Micro-USB / Type-C port on the STM32 board** (or the USB-to-UART debug port on the base).
-3. **Launch Live Controller on Laptop:**
-   ```bash
-   python3 run_show.py --hardware
-   ```
-   * The program automatically detects the serial connection (e.g. `/dev/ttyUSB0` on Linux or `COMx` on Windows) using the Hiwonder servo bus protocol.
-   * As you click, the arm physically executes the stage gestures.
+Press **Space** or **Enter** to advance one cue at a time. Press **Q** to quit.
 
 ---
 
-### Method B: Over Wi-Fi / SSH or Internet (Onboard Jetson)
-Because the JetArm already has an onboard **NVIDIA Jetson computer** mounted to its base, you can let the Jetson run the arm directly:
+## 6. Step 4: Connecting & Launching on JetArm Hardware (Jetson Orin Nano)
 
-1. **Power Both Boards:**
-   * Plug **12V / 5A** into the STM32 board.
-   * Plug **19V** into the Jetson board.
-2. **On the Jetson (via SSH, Wi-Fi, or direct monitor/keyboard):**
-   ```bash
-   # Clone or pull updates directly from GitHub:
-   git clone https://github.com/srinivasugithub/jetarm-awards-cohost.git
-   cd jetarm-awards-cohost
-   pip3 install -r requirements.txt
-   ```
-3. **Start the show on the JetArm:**
-   ```bash
-   python3 run_show.py --hardware
-   ```
-   Now the arm moves autonomously on stage, and you trigger cues from your laptop terminal over Wi-Fi (or by plugging the wireless clicker dongle directly into the Jetson's USB port).
-   ```
-   Now the arm moves autonomously on stage, and you trigger cues from your laptop terminal over Wi-Fi (or by plugging the wireless clicker dongle directly into the Jetson's USB port).
+### Important: `--dry-run` vs. `--live` / `--hardware`
+* **`--dry-run` (Rehearsal Only):** The physical arm **will NOT move**. It displays gestures on screen and plays audio so you can practice timing safely without hardware plugged in.
+* **`--live` or `--hardware` (Live Movement):** Connects to the JetArm ROS 2 node and transmits real movement commands to the 6-DOF bus servos.
+
+---
+
+### Hardware Connection & Launch Sequence
+
+On Hiwonder JetArm running the official ROS 2 image:
+
+```bash
+# Step 1: Stop the stock auto-start demo service (once per boot)
+sudo systemctl stop start_app_node.service
+
+# Step 2: In Terminal 1, launch the official JetArm hardware controller SDK
+ros2 launch sdk jetarm_sdk.launch.py
+
+# Step 3: In Terminal 2, navigate to jetarm-awards-cohost and run diagnostic checks:
+python3 run_show.py --test tts        # Test speaker voice output
+python3 run_show.py --test sfx        # Test drumroll, fanfare, applause, beep SFX
+python3 run_show.py --live --test wave       # Test physical arm wave
+python3 run_show.py --live --test gestures   # Test all stage gestures
+python3 run_show.py --live --test buzzer     # Test onboard hardware buzzer
+
+```
+
+---
+
+### ROS 2 Topic & Servo Mapping Reference
+* **Servo Topic:** `/ros_robot_controller/bus_servo/set_position` (`ros_robot_controller_msgs/msg/ServosPosition`)
+* **Buzzer Topic:** `/ros_robot_controller/set_buzzer` (`ros_robot_controller_msgs/msg/BuzzerState`)
+* **Service Ready:** `/ros_robot_controller/init_finish` (`std_srvs/srv/Trigger`)
+
+**Servo IDs:**
+* **ID 1:** Base / Waist Pan (0 = Right, 500 = Center, 1000 = Left)
+* **ID 2:** Shoulder (550 = Rest)
+* **ID 3:** Elbow (225 = Rest, 500 = Raised)
+* **ID 4:** Wrist Pitch (400 = Rest, 500 = Level)
+* **ID 5:** Wrist Roll (500 = Level)
+* **ID 10:** Gripper (300 = Open, 600 = Closed)
 
 ---
 
 ### Live Stage 5-Point Hardware Checklist
-1. **Podium Placement:** Place JetArm firmly on the stage podium or table, clear of any water glasses or loose papers within a 50cm radius.
-2. **Dual Power:**
-   * Plug the **12V / 5A DC adapter** into the STM32 servo expansion board.
-   * Plug the **19V DC adapter** into the NVIDIA Jetson compute board.
-3. **Audio Connection:** Plug a 3.5mm audio cable or HDMI output from your laptop/Jetson into the auditorium PA sound mixer.
-4. **Wireless Clicker:** Plug the USB receiver dongle for your presentation clicker into the laptop/Jetson.
-5. **Volume Soundcheck:** Play any test sound from your laptop to set PA volume levels with the venue audio engineer.
+1. **Podium Placement:** Use a stable surface and keep people and loose objects outside the arm’s full movement area.
+2. **Power:** Use only the adapters specified for your hardware, and verify the connector and power ratings against the device labels before connecting them.
+3. **Audio Connection:** Plug USB speaker, 3.5mm audio cable, or HDMI output from your Jetson/laptop into the auditorium PA sound mixer.
+4. **Wireless Clicker:** Plug the USB receiver dongle for your presentation clicker into the Jetson or laptop USB port.
+5. **Volume Soundcheck:** Run `python3 run_show.py --test sfx` to verify drumroll and applause sound levels with the venue audio engineer.
 
 ---
 
 ## 7. Step 5: Running Live on Stage
 
-Once the hardware is connected, launch the live show controller:
+Copy the updated YAML and the matching Piper WAVs to the Jetson before the soundcheck. The paths below assume the YAML is in the project's default config location and the WAVs are in `~/jetarm-voice-test/award-audio` on the **Jetson**. If you copied them elsewhere, supply that location with `--config` or `--audio-dir` as appropriate.
 
 ```bash
-python3 run_show.py --hardware
+python3 run_show.py --live --audio-dir "$HOME/jetarm-voice-test/award-audio"
 ```
 
 ### Stage Terminal HUD Display:
@@ -258,20 +257,19 @@ python3 run_show.py --hardware
 
 ## 8. Emergency Controls & Troubleshooting
 
-### Emergency Stop
-* If you need to immediately cut sound or freeze the arm, press **`Q`** or **`Esc`** on the laptop keyboard.
-* The system will silence audio output and smoothly park the arm in its neutral upright pose.
+### Stop the Show
+* Press **`Q`** or **`Esc`** in the focused keyboard/clicker terminal to request a software stop. In voice-only rehearsal, use **Ctrl+C**.
+* Stopping the live show can command a park movement; it does not guarantee the arm freezes in place. Keep clear and follow the venue's hardware stop procedure if movement is unsafe.
 
-### Replay a Line
-* If someone in the audience cheered too loudly over the announcement or you want to repeat the winner:
-* Press **`R`** on the keyboard to restart the current award from its intro.
+### Repeat a Winner Announcement
+* Have the presenter repeat the name aloud. The current `R` shortcut restarts from the first award, not the current line; avoid it during the live show.
 
 ### Rapid Clicker Protection
-* The software includes an automatic 0.4-second debounce filter. If you accidentally double-click the remote, it will ignore the second click so lines are never skipped mid-sentence.
+* The keyboard/clicker loop filters very rapid repeats (0.35 seconds). This is not an audio lock: wait until the current line finishes before advancing.
 
 ### Verification Health Check
-Before going on stage, you can verify that all 13 internal components and kinematics routines are healthy by running:
+Run the project's automated checks from the project folder:
 ```bash
-pytest awards_cohost/tests/ -v
+python3 -m pytest awards_cohost/tests/ -v
 ```
-*(All 13 tests should display `PASSED` in green).*
+Passing tests do not replace a microphone, PA, clicker, and hardware soundcheck.

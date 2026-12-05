@@ -1,6 +1,8 @@
 show_title: "Annual Department & Fun Awards 2026"
 presenter_name: "Host"
 cohost_name: "JetArm"
+cohost_intro: "Hello, everyone! I'm JetArm, your robotic co-host. I'm here to celebrate the people and teams who made this year special. Thank you for joining us!"
+cohost_intro_repeat: "I'm JetArm, your robotic co-host."
 
 awards:
   - id: 1

@@ -3,27 +3,108 @@
 JetArm Awards Ceremony Stage Runner
 
 Interactive runtime and rehearsal loop for live stage award announcements.
-Responds to wireless presenter slide clickers, USB remotes, or keyboard spacebar.
+Responds instantly to wireless presenter slide clickers, USB remotes, or keyboard.
 """
 from __future__ import annotations
+import argparse
+import shutil
+from functools import partial
+import logging
 import os
+import select
 import sys
 import time
-import argparse
-import logging
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, ".."))
 if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
-from awards_cohost.core.manifest_parser import load_manifest
 from awards_cohost.core.arm_controller import ArmController
-from awards_cohost.core.audio_player import AudioPlayer
-from awards_cohost.core.show_state_machine import ShowStateMachine, ShowPhase
+from awards_cohost.core.audio_player import AudioPlayer, SoundFX, Voice
+from awards_cohost.core.manifest_parser import load_manifest
+from awards_cohost.core.show_state_machine import ShowPhase, ShowStateMachine
+from awards_cohost.core.voice_cues import (
+    INTRODUCE_CUE, NEXT_AWARD_CUE, REPORT_CATEGORIES_CUE, STOP_CUE, wait_for_cue, winner_requests,
+)
+from awards_cohost.gestures.stage_gestures import GESTURE_POSES
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("ShowRunner")
+
+
+def run_voice_awards(manifest, audio_dir: str, model, audio: AudioPlayer, listen=None) -> None:
+    listen = listen or wait_for_cue
+    playlist = [
+        (award.category, [
+            os.path.join(audio_dir, f"award_{award.id}_{cue}.wav")
+            for cue in ("intro", "suspense", "reveal", "outro")
+        ])
+        for award in manifest.awards
+    ]
+    intro_path = os.path.join(audio_dir, "cohost_intro.wav") if manifest.cohost_intro else None
+    for _, clips in playlist:
+        for clip in clips:
+            if not os.path.isfile(clip):
+                raise SystemExit(f"Missing rehearsal audio: {clip}. Prepare the Piper audio first.")
+    if audio.mock_audio or not audio.player_cmd:
+        raise SystemExit("Voice rehearsal needs a working audio player and non-mock audio.")
+
+    requests = {}
+    for award_index, (category, _) in enumerate(playlist):
+        for phrase in winner_requests(category):
+            requests[phrase] = award_index if phrase not in requests else None
+    announced_count = 0
+    print('To repeat a winner, say "repeat winner of" followed by the category name.', flush=True)
+    try:
+        while True:
+            commands = (NEXT_AWARD_CUE, REPORT_CATEGORIES_CUE, STOP_CUE)
+            if intro_path:
+                commands += (INTRODUCE_CUE,)
+            command = listen(model, (*commands, *requests))
+            if command == STOP_CUE:
+                print("Voice rehearsal stopped.")
+                break
+            if command == REPORT_CATEGORIES_CUE:
+                print(manifest.category_report, flush=True)
+                audio.play_cue("award_categories_report", manifest.category_report, blocking=True)
+                continue
+            if command == INTRODUCE_CUE:
+                if not os.path.isfile(intro_path):
+                    print(f"Missing welcome audio: {intro_path}. Regenerate the Piper audio.", flush=True)
+                else:
+                    audio.play_file(intro_path, blocking=True)
+                intro_path = (
+                    os.path.join(audio_dir, "cohost_intro_repeat.wav")
+                    if manifest.cohost_intro_repeat else None
+                )
+                continue
+            if command in requests:
+                award_index = requests[command]
+                if award_index is None:
+                    print("That category name is ambiguous. Try the full category name.", flush=True)
+                elif award_index >= announced_count:
+                    print(f"The winner of {playlist[award_index][0]} has not been announced yet.", flush=True)
+                else:
+                    category, clips = playlist[award_index]
+                    print(f"Repeating the winner of {category}.", flush=True)
+                    audio.play_file(clips[2], blocking=True)
+                continue
+            if announced_count >= len(playlist):
+                print('All awards have already been announced. Say "report the awards category" or "stop".', flush=True)
+                continue
+            category, clips = playlist[announced_count]
+            print(f"Announcing: {category}", flush=True)
+            for clip in clips:
+                audio.play_file(clip, blocking=True)
+            announced_count += 1
+    except KeyboardInterrupt:
+        print("\nVoice rehearsal stopped.")
+    except RuntimeError as error:
+        raise SystemExit(f"Microphone capture failed: {error}") from error
+    finally:
+        audio.stop()
+
 
 def print_hud(sm: ShowStateMachine) -> None:
     """Renders stage HUD on the operator terminal."""
@@ -52,20 +133,79 @@ def print_hud(sm: ShowStateMachine) -> None:
         print("\n  Show State: READY TO START (Press Clicker to begin)")
 
     print("\n" + "-" * 64)
-    print("  Controls: [SPACE / CLICKER] Next Cue  |  [R] Replay  |  [Q / ESC] Quit")
+    print("  Controls: [SPACE / ENTER / CLICKER] Next Cue  |  [R] Replay  |  [Q / ESC] Quit")
+    print("  Gestures: [W] Wave  |  [C] Clap  |  [D] Drumroll  |  [P] Point Screen  |  [B] Bow")
     print("-" * 64 + "\n")
+
+
+def read_interactive_key(timeout: float = 0.2) -> str:
+    """
+    Reads a single keypress or clicker escape sequence without requiring Enter.
+    Handles wireless presentation clickers (PageDown, Right, Left, B, Space).
+    """
+    if not (os.name == "posix" and sys.stdin.isatty()):
+        return ""
+
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+        if not rlist:
+            return ""
+
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":  # Escape sequence (arrows, PageDown, Esc)
+            rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if not rlist:
+                return "q"  # Bare Esc key acts as quit / emergency stop
+            seq = sys.stdin.read(2)
+            if seq in ("[C", "[B", "[6"):  # Right arrow, Down arrow, PageDown
+                return " "  # Advance
+            if seq in ("[D", "[A", "[5"):  # Left arrow, Up arrow, PageUp
+                return "r"  # Replay / back
+            return ""
+        return ch.lower()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+
 
 def run_show_loop(
     manifest_path: str,
     audio_dir: str,
-    dry_run: bool = False,
+    dry_run: bool = True,
+    backend: str = "rclpy",
+    tts_engine: str = "auto",
     auto_advance: bool = False,
     rehearse_delay: float = 1.5,
+    voice_model=None,
+    enable_sfx: bool = True,
+    pulse_source: str | None = None,
 ) -> None:
     manifest = load_manifest(manifest_path)
-    arm = ArmController(dry_run=dry_run)
-    audio = AudioPlayer(cache_dir=audio_dir, mock_audio=dry_run)
-    sm = ShowStateMachine(manifest=manifest, arm=arm, audio=audio, audio_cache_dir=audio_dir)
+    audio = AudioPlayer(
+        cache_dir=audio_dir,
+        mock_audio=(dry_run and tts_engine == "mock"),
+        tts_engine=tts_engine,
+        enable_sfx=enable_sfx and voice_model is None,
+    )
+    if voice_model is not None:
+        run_voice_awards(manifest, audio_dir, voice_model, audio,
+                         listen=partial(wait_for_cue, pulse_source=pulse_source))
+        return
+    arm = ArmController(dry_run=dry_run, backend=backend)
+
+    sm = ShowStateMachine(
+        manifest=manifest,
+        arm=arm,
+        audio=audio,
+        audio_cache_dir=audio_dir,
+        concurrent_motion=True,
+        debounce_sec=0.35,
+    )
 
     print_hud(sm)
 
@@ -76,27 +216,126 @@ def run_show_loop(
             sm.trigger_advance()
             print_hud(sm)
         logger.info("Auto-rehearsal complete!")
+        arm.close()
         return
 
-    # Interactive Clicker Loop
+    # Interactive Clicker / Keyboard Loop
     try:
-        import select
+        is_tty = os.name == "posix" and sys.stdin.isatty()
         while sm.current_phase != ShowPhase.FINISHED:
-            line = input("Press [ENTER/CLICKER] to advance cue, 'r' to replay, 'q' to quit: ").strip().lower()
-            if line == "q":
-                sm.emergency_reset()
-                break
-            elif line == "r":
-                logger.info("Replaying current award...")
-                sm.current_phase = ShowPhase.IDLE
-                sm.trigger_advance()
+            if is_tty:
+                key = read_interactive_key(timeout=0.2)
+                if not key:
+                    continue
+
+                if key in ("q", "\x03"):  # Quit or Ctrl-C
+                    sm.emergency_reset()
+                    break
+                elif key in (" ", "\r", "\n"):  # Clicker advance / Space / Enter
+                    sm.trigger_advance()
+                    print_hud(sm)
+                elif key == "r":  # Replay
+                    logger.info("Replaying current award...")
+                    sm.current_phase = ShowPhase.IDLE
+                    sm.trigger_advance()
+                    print_hud(sm)
+                elif key == "w":  # Wave gesture
+                    arm.wave()
+                elif key == "c":  # Clap
+                    arm.clap()
+                elif key == "d":  # Drumroll
+                    arm.drumroll_tap()
+                elif key == "p":  # Point screen
+                    arm.point_screen()
+                elif key == "b":  # Bow
+                    arm.gentle_bow()
             else:
-                sm.trigger_advance()
-            print_hud(sm)
+                line = input("Press [ENTER/CLICKER] to advance cue, 'r' to replay, 'q' to quit: ").strip().lower()
+                if line == "q":
+                    sm.emergency_reset()
+                    break
+                elif line == "r":
+                    logger.info("Replaying current award...")
+                    sm.current_phase = ShowPhase.IDLE
+                    sm.trigger_advance()
+                else:
+                    sm.trigger_advance()
+                print_hud(sm)
 
     except (KeyboardInterrupt, EOFError):
         sm.emergency_reset()
         print("\nShow stopped by operator.")
+    finally:
+        arm.close()
+
+
+def run_diagnostics(test_name: str, dry_run: bool, backend: str, tts_engine: str) -> None:
+    """Standalone diagnostic routines matching jetarm_examples testing style."""
+    logger.info(f"--- Running JetArm Diagnostic Test: [{test_name}] ---")
+
+    if test_name == "tts":
+        voice = Voice(engine=tts_engine)
+        text = "Hello! I am JetArm, your stage co-host. Can you hear me clearly?"
+        logger.info(f"Testing speech: '{text}'")
+        voice.say(text, blocking=True)
+        logger.info("TTS test complete.")
+
+    elif test_name == "sfx":
+        sfx = SoundFX(enabled=True)
+        for name in ("drumroll", "fanfare", "applause", "beep"):
+            logger.info(f"Playing SFX: {name}")
+            sfx.play(name, wait=True)
+            time.sleep(0.5)
+        logger.info("SFX test complete.")
+
+    elif test_name == "wave":
+        arm = ArmController(dry_run=dry_run, backend=backend)
+        try:
+            logger.info("Executing Wave...")
+            arm.wave()
+            logger.info("Wave test complete.")
+        finally:
+            arm.close()
+
+    elif test_name == "gestures":
+        arm = ArmController(dry_run=dry_run, backend=backend)
+        try:
+            for gesture in ("LOOK_AUDIENCE", "EXPLAIN_GESTURE", "DRUMROLL_TAP", "POINT_SCREEN", "CLAP_APPLAUSE", "GENTLE_BOW"):
+                logger.info(f"Executing gesture: {gesture}")
+                arm.play_gesture(gesture, animated=True)
+                time.sleep(0.5)
+            logger.info("All gestures tested successfully.")
+        finally:
+            arm.close()
+
+    elif test_name == "buzzer":
+        arm = ArmController(dry_run=dry_run, backend=backend)
+        try:
+            logger.info("Testing onboard buzzer...")
+            res = arm.beep(repeat=3)
+            if res is None:
+                logger.info("Hardware buzzer not available on this bus; testing audio beep SFX.")
+                sfx = SoundFX(enabled=True)
+                sfx.play("beep", wait=True)
+            logger.info("Buzzer test complete.")
+        finally:
+            arm.close()
+
+    elif test_name == "hardware":
+        arm = ArmController(dry_run=False, backend=backend)
+        try:
+            logger.info(f"Connected: {arm.is_connected}, Backend: {arm.backend}")
+            if arm.is_connected:
+                logger.info("Hardware connection verified.")
+                arm.go_rest()
+            else:
+                logger.warning("Hardware connection could not be established.")
+        finally:
+            arm.close()
+
+    else:
+        logger.error(f"Unknown test '{test_name}'. Available: tts, sfx, wave, gestures, buzzer, hardware")
+
 
 def main():
     pkg_dir = os.path.abspath(os.path.dirname(__file__))
@@ -106,20 +345,66 @@ def main():
     parser = argparse.ArgumentParser(description="Hiwonder JetArm Awards Ceremony Co-Host Runner")
     parser.add_argument("--config", default=default_config, help="Path to manifest YAML")
     parser.add_argument("--audio-dir", default=default_audio_dir, help="Path to cached WAV files")
-    parser.add_argument("--dry-run", action="store_true", default=True, help="Run without physical arm hardware")
-    parser.add_argument("--hardware", action="store_true", help="Connect to physical JetArm hardware")
+    parser.add_argument("--dry-run", action="store_true", help="Rehearsal simulation mode (arm does not move)")
+    parser.add_argument("--live", action="store_true", help="Connect to physical JetArm hardware over ROS 2")
+    parser.add_argument("--hardware", action="store_true", help="Alias for --live")
+    parser.add_argument("--backend", choices=["rclpy", "cli", "mock"], default="rclpy", help="ROS 2 backend (rclpy or cli)")
+    parser.add_argument("--tts", choices=["auto", "kokoro", "espeak", "mock"], default="auto", help="Text-to-speech engine")
+    parser.add_argument("--no-sfx", action="store_true", help="Disable sound effects")
     parser.add_argument("--auto-advance", action="store_true", help="Auto-advance cues for automated rehearsal/testing")
     parser.add_argument("--rehearse-delay", type=float, default=1.0, help="Delay between cues in auto-advance mode")
+    parser.add_argument("--voice-model", help='Path to unpacked English Vosk model; say "next award" to play each award')
+    microphone_options = parser.add_mutually_exclusive_group()
+    microphone_options.add_argument("--mic-device", type=int, help="Input device number from python -m sounddevice")
+    microphone_options.add_argument("--pulse-source", help='PulseAudio input source (use "default" on WSLg)')
+    parser.add_argument("--test", choices=["tts", "sfx", "wave", "gestures", "buzzer", "hardware"], help="Run a standalone hardware diagnostic test")
     args = parser.parse_args()
+    if args.mic_device is not None and (not args.voice_model or args.mic_device < 0):
+        parser.error("--mic-device requires --voice-model and a nonnegative input device number")
+    if args.pulse_source is not None and (not args.voice_model or not shutil.which("ffmpeg")):
+        parser.error("--pulse-source requires --voice-model and ffmpeg")
 
-    is_dry_run = not args.hardware
+    is_live = bool(args.live or args.hardware)
+    dry_run = not is_live
+
+    if args.test:
+        run_diagnostics(args.test, dry_run=dry_run, backend=args.backend, tts_engine=args.tts)
+        return
+
+    voice_model = None
+    if args.voice_model:
+        if is_live or args.auto_advance:
+            parser.error("--voice-model is for laptop rehearsal only; omit --live/--hardware and --auto-advance")
+        if args.audio_dir == default_audio_dir:
+            parser.error("Voice rehearsal requires --audio-dir pointing to prepared Piper speech")
+        try:
+            from vosk import Model
+
+            if args.pulse_source is None:
+                import sounddevice
+
+                if args.mic_device is not None:
+                    sounddevice.default.device = (args.mic_device, sounddevice.default.device[1])
+                sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16")
+            voice_model = Model(args.voice_model)
+        except Exception as error:
+            parser.error(f"Cannot initialize voice rehearsal: {error}. "
+                         "For input-device errors, list devices with python -m sounddevice "
+                         "and select an input with --mic-device.")
+
     run_show_loop(
         manifest_path=args.config,
         audio_dir=args.audio_dir,
-        dry_run=is_dry_run,
+        dry_run=dry_run,
+        backend=args.backend,
+        tts_engine=args.tts,
         auto_advance=args.auto_advance,
         rehearse_delay=args.rehearse_delay,
+        voice_model=voice_model,
+        enable_sfx=(not args.no_sfx),
+        pulse_source=args.pulse_source,
     )
+
 
 if __name__ == "__main__":
     main()

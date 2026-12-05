@@ -21,12 +21,27 @@ class AwardItem:
     reveal_gesture: str = "POINT_SCREEN"
     outro_gesture: str = "CLAP_APPLAUSE"
 
+    @property
+    def spoken_category(self) -> str:
+        return f"Award category: {self.category}."
+
+    @property
+    def spoken_intro(self) -> str:
+        return f"{self.spoken_category} {self.intro}"
+
 @dataclass
 class AwardsShowManifest:
     show_title: str
     presenter_name: str
     cohost_name: str
     awards: list[AwardItem] = field(default_factory=list)
+    cohost_intro: str = ""
+    cohost_intro_repeat: str = ""
+
+    @property
+    def category_report(self) -> str:
+        categories = "\n".join(f"{award.category.rstrip('.!?')}." for award in self.awards)
+        return f"Here are the award categories.\n{categories}"
 
 def load_manifest(yaml_path: str) -> AwardsShowManifest:
     """
@@ -94,4 +109,6 @@ def load_manifest(yaml_path: str) -> AwardsShowManifest:
         presenter_name=str(data.get("presenter_name", "Host")),
         cohost_name=str(data.get("cohost_name", "JetArm")),
         awards=parsed_awards,
+        cohost_intro=str(data.get("cohost_intro") or "").strip(),
+        cohost_intro_repeat=str(data.get("cohost_intro_repeat") or "").strip(),
     )

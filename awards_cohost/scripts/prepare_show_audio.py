@@ -8,6 +8,9 @@ import os
 import sys
 import argparse
 import logging
+import shutil
+import subprocess
+import tempfile
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, "..", ".."))
@@ -26,6 +29,8 @@ def synthesize_show_audio(
     voice: str = "en-US-ChristopherNeural",
     mock: bool = False,
     openai_key: str | None = None,
+    piper_model: str | None = None,
+    piper_python: str = sys.executable,
 ) -> dict[str, str]:
     """
     Synthesizes and caches WAV files for all awards show spoken lines.
@@ -43,18 +48,48 @@ def synthesize_show_audio(
     os.makedirs(output_dir, exist_ok=True)
     generated_files: dict[str, str] = {}
 
-    for award in manifest.awards:
+    for award_index, award in enumerate(manifest.awards):
         segments = {
-            f"award_{award.id}_intro": award.intro,
+            f"award_{award.id}_intro": award.spoken_intro,
             f"award_{award.id}_suspense": award.suspense_phrase,
             f"award_{award.id}_reveal": f"{award.winner}!",
             f"award_{award.id}_outro": award.outro,
         }
+        if award_index == 0:
+            segments["award_categories_report"] = manifest.category_report
+            if manifest.cohost_intro:
+                segments = {"cohost_intro": manifest.cohost_intro, **segments}
+                if manifest.cohost_intro_repeat:
+                    segments["cohost_intro_repeat"] = manifest.cohost_intro_repeat
 
         for cue_key, text in segments.items():
             wav_path = os.path.join(output_dir, f"{cue_key}.wav")
             
-            if mock or (not openai_key and not _is_edge_tts_available()):
+            if piper_model:
+                logger.info("Synthesizing [PIPER]: %s", cue_key)
+                with tempfile.TemporaryDirectory(dir=output_dir) as temp_dir:
+                    slowed_path = os.path.join(temp_dir, "slowed.wav")
+                    is_award_intro = cue_key == f"award_{award.id}_intro" and bool(award.intro.strip())
+                    parts = (award.spoken_category, award.intro) if is_award_intro else (text,)
+                    ffmpeg = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+                    for part_index, part in enumerate(parts):
+                        raw_path = os.path.join(temp_dir, f"part_{part_index}.wav")
+                        subprocess.run(
+                            [piper_python, "-m", "piper", "-m", piper_model, "-f", raw_path, "--", part],
+                            check=True,
+                        )
+                        ffmpeg.extend(["-i", raw_path])
+                    if is_award_intro:
+                        ffmpeg.extend([
+                            "-filter_complex",
+                            "[0:a]atempo=0.80,apad=pad_dur=2[category];"
+                            "[1:a]atempo=0.80[intro];[category][intro]concat=n=2:v=0:a=1",
+                        ])
+                    else:
+                        ffmpeg.extend(["-af", "atempo=0.80"])
+                    subprocess.run([*ffmpeg, slowed_path], check=True)
+                    os.replace(slowed_path, wav_path)
+            elif mock or (not openai_key and not _is_edge_tts_available()):
                 # Create offline mock WAV
                 logger.info(f"Synthesizing [MOCK]: {cue_key} -> '{text}'")
                 create_mock_wav(wav_path, duration_sec=0.25)
@@ -107,13 +142,27 @@ def main():
 
     parser = argparse.ArgumentParser(description="Pre-render audio for JetArm Awards Show")
     parser.add_argument("--config", default=default_config, help="Path to manifest YAML")
-    parser.add_argument("--output-dir", default=default_audio_dir, help="Output directory for WAVs")
+    parser.add_argument("--output-dir", help="Output directory for WAVs")
     parser.add_argument("--voice", default="en-US-ChristopherNeural", help="Voice model name")
     parser.add_argument("--mock", action="store_true", help="Generate mock WAVs without network access")
+    parser.add_argument("--piper-model", help="Path to a local Piper ONNX voice model")
+    parser.add_argument("--piper-python", default=sys.executable, help="Python executable with Piper installed")
     args = parser.parse_args()
+    if args.piper_model:
+        if args.mock:
+            parser.error("--piper-model cannot be combined with --mock")
+        if not args.output_dir:
+            parser.error("--piper-model requires a separate --output-dir for rehearsal audio")
+        if not shutil.which("ffmpeg"):
+            parser.error("Piper audio preparation requires ffmpeg")
+        if not all(os.path.isfile(args.piper_model + suffix) for suffix in ("", ".json")):
+            parser.error("Piper requires the ONNX model and its adjacent .onnx.json file")
 
     manifest = load_manifest(args.config)
-    synthesize_show_audio(manifest, args.output_dir, voice=args.voice, mock=args.mock)
+    synthesize_show_audio(
+        manifest, args.output_dir or default_audio_dir, voice=args.voice, mock=args.mock,
+        piper_model=args.piper_model, piper_python=args.piper_python,
+    )
     print("Audio pre-generation complete!")
 
 if __name__ == "__main__":

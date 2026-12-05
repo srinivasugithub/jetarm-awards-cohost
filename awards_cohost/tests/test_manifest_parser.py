@@ -40,6 +40,7 @@ awards:
     assert award.category == "Code Ninja"
     assert award.winner == "Jane Doe"
     assert award.intro_gesture == "LOOK_AUDIENCE"
+    assert award.spoken_intro == f"Award category: {award.category}. {award.intro}"
 
 def test_load_invalid_manifest_missing_fields(tmp_path):
     bad_yaml = "show_title: 'Incomplete'\nawards: [{id: 1}]"
