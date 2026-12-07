@@ -61,6 +61,9 @@ def synthesize_show_audio(
                 segments = {"cohost_intro": manifest.cohost_intro, **segments}
                 if manifest.cohost_intro_repeat:
                     segments["cohost_intro_repeat"] = manifest.cohost_intro_repeat
+        if award_index == len(manifest.awards) - 1:
+            segments["show_conclusion"] = f"Thank you everyone from {manifest.show_title}! Congratulations to all our winners!"
+            segments["awards_finished"] = "Awards are finished for today, we will see new winner next year in fun awards!"
 
         for cue_key, text in segments.items():
             wav_path = os.path.join(output_dir, f"{cue_key}.wav")

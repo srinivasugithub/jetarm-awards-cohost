@@ -376,7 +376,7 @@ def run_show_loop(
     # Interactive Clicker / Keyboard / Voice Loop
     try:
         is_tty = os.name == "posix" and sys.stdin.isatty()
-        while sm.current_phase != ShowPhase.FINISHED and not stop_event.is_set():
+        while not stop_event.is_set():
             action = None
             try:
                 action = action_queue.get_nowait()

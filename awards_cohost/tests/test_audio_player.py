@@ -41,10 +41,12 @@ def test_synthesize_show_audio_mock(tmp_path):
     audio_dir = tmp_path / "audio_cache"
 
     generated_files = synthesize_show_audio(manifest, str(audio_dir), mock=True)
-    assert len(generated_files) == len(manifest.awards) * 4 + 3
+    assert len(generated_files) == len(manifest.awards) * 4 + 5
     assert "award_categories_report" in generated_files
     assert "cohost_intro" in generated_files
     assert "cohost_intro_repeat" in generated_files
+    assert "show_conclusion" in generated_files
+    assert "awards_finished" in generated_files
     for file_path in generated_files.values():
         assert os.path.exists(file_path)
 

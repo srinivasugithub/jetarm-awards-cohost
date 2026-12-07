@@ -86,6 +86,17 @@ class ShowStateMachine:
             else:
                 self._transition_to(ShowPhase.FINISHED)
 
+        elif self.current_phase == ShowPhase.FINISHED:
+            finished_msg = "Awards are finished for today, we will see new winner next year in fun awards!"
+            logger.info(f"🎉 Post-show cue: '{finished_msg}'")
+            if self.concurrent_motion:
+                t = threading.Thread(target=self.arm.gentle_bow, daemon=True)
+                t.start()
+                self._action_threads.append(t)
+            else:
+                self.arm.gentle_bow()
+            self.audio.play_cue("awards_finished", finished_msg, blocking=False)
+
         return self.current_phase
 
     def play_full_award(
@@ -101,6 +112,17 @@ class ShowStateMachine:
         self._abort.clear()
 
         if self.current_phase == ShowPhase.FINISHED:
+            finished_msg = "Awards are finished for today, we will see new winner next year in fun awards!"
+            logger.info(f"🎉 Post-show cue: '{finished_msg}'")
+            if self.concurrent_motion:
+                t = threading.Thread(target=self.arm.gentle_bow, daemon=True)
+                t.start()
+                self._action_threads.append(t)
+            else:
+                self.arm.gentle_bow()
+            self.audio.play_cue("awards_finished", finished_msg, blocking=True)
+            if callable(callback):
+                callback()
             return self.current_phase
 
         if self.current_phase == ShowPhase.OUTRO:
