@@ -11,6 +11,7 @@ import shutil
 from functools import partial
 import logging
 import os
+import re
 import select
 import sys
 import time
@@ -80,15 +81,37 @@ def find_working_mic_device() -> Optional[object]:
 
 
 def classify_voice_intent(text: str) -> Optional[str]:
-    """Classifies natural spoken text into stage commands."""
-    t = f" {text.lower()} "
+    """Classifies natural spoken text into stage commands.
+
+    Accepts single command words ('wave', 'clap', 'next', 'drumroll', etc.)
+    and wake-phrase variations ('hi jet arm wave', 'jetarm next award', 'hi jet ram clap').
+    Single-letter vocalizations ('d', 'w', 'c', etc.) are rejected to prevent false positives.
+    """
+    raw = text.strip().lower()
+    if not raw:
+        return None
+
+    # Strip optional wake prefixes ("hi jet arm", "hey jetarm", "jet arm", "hi jet ram", etc.)
+    cleaned = re.sub(
+        r"^(?:hi|hey|hello)?\s*(?:jet\s*arm|jetarm|jet\s*ram|jetram)\s*",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    # If the user only said the greeting ("hi jet arm", "hello jetarm") with no command:
+    if not cleaned and any(g in raw for g in ("jet arm", "jetarm", "jet ram", "jetram")):
+        return "introduce"
+
+    target = cleaned if cleaned else raw
+    t = f" {target} "
 
     # Emergency halt takes top precedence
     if any(w in t for w in (" stop ", " quit ", " exit ", " halt ", " emergency ")):
         return "stop"
 
     # [W] Wave gesture commands
-    if any(w in t for w in (" wave ", " waving ", " wave hand ", " wave hello ", " say hello ", " hello jetarm ", " hi jetarm ")):
+    if any(w in t for w in (" wave ", " waving ", " wave hand ", " wave hello ", " say hello ")):
         return "wave"
 
     # [C] Clap / Applause gesture commands
@@ -120,23 +143,6 @@ def classify_voice_intent(text: str) -> Optional[str]:
     # Advance to next award
     if any(w in t for w in (" next award ", " next ", " award ", " continue ", " advance ", " go next ")):
         return "next"
-
-    # Single-word or single-letter vocalizations ("w", "c", "d", "p", "b", "r")
-    words = text.lower().split()
-    if len(words) == 1:
-        w = words[0]
-        if w in ("w", "wave"):
-            return "wave"
-        if w in ("c", "clap"):
-            return "clap"
-        if w in ("d", "drum", "drumroll"):
-            return "drumroll"
-        if w in ("p", "point"):
-            return "point"
-        if w in ("b", "bow"):
-            return "bow"
-        if w in ("r", "replay", "repeat"):
-            return "replay"
 
     return None
 

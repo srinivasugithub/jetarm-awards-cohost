@@ -61,47 +61,67 @@ def test_next_award_plays_one_complete_award_in_manifest_order(tmp_path, monkeyp
 
 
 def test_classify_voice_intent_gestures_and_replay():
-    # [W] Wave
+    # Single-letter commands must be rejected to prevent false positives
+    assert run_show.classify_voice_intent("d") is None
+    assert run_show.classify_voice_intent("w") is None
+    assert run_show.classify_voice_intent("c") is None
+    assert run_show.classify_voice_intent("p") is None
+    assert run_show.classify_voice_intent("b") is None
+    assert run_show.classify_voice_intent("r") is None
+
+    # [W] Wave (one word & with hi jet arm / hi jet ram)
     assert run_show.classify_voice_intent("wave") == "wave"
     assert run_show.classify_voice_intent("wave hand") == "wave"
-    assert run_show.classify_voice_intent("can you wave please") == "wave"
-    assert run_show.classify_voice_intent("w") == "wave"
+    assert run_show.classify_voice_intent("hi jet arm wave") == "wave"
+    assert run_show.classify_voice_intent("hi jet ram wave") == "wave"
+    assert run_show.classify_voice_intent("jetarm wave") == "wave"
 
-    # [C] Clap
+    # [C] Clap (one word & with hi jet arm / hi jet ram)
     assert run_show.classify_voice_intent("clap") == "clap"
     assert run_show.classify_voice_intent("applause") == "clap"
-    assert run_show.classify_voice_intent("give a round of applause") == "clap"
-    assert run_show.classify_voice_intent("c") == "clap"
+    assert run_show.classify_voice_intent("hi jet arm clap") == "clap"
+    assert run_show.classify_voice_intent("hi jet ram clap") == "clap"
 
-    # [D] Drumroll
+    # [D] Drumroll (one word & with hi jet arm / hi jet ram)
     assert run_show.classify_voice_intent("drumroll") == "drumroll"
     assert run_show.classify_voice_intent("drum roll please") == "drumroll"
     assert run_show.classify_voice_intent("drum") == "drumroll"
-    assert run_show.classify_voice_intent("d") == "drumroll"
+    assert run_show.classify_voice_intent("hi jet arm drumroll") == "drumroll"
+    assert run_show.classify_voice_intent("hi jet ram drumroll") == "drumroll"
 
-    # [P] Point Screen
+    # [P] Point Screen (one word & with hi jet arm / hi jet ram)
+    assert run_show.classify_voice_intent("point") == "point"
     assert run_show.classify_voice_intent("point screen") == "point"
     assert run_show.classify_voice_intent("point to screen") == "point"
-    assert run_show.classify_voice_intent("point") == "point"
-    assert run_show.classify_voice_intent("p") == "point"
+    assert run_show.classify_voice_intent("hi jet arm point") == "point"
+    assert run_show.classify_voice_intent("hi jet ram point screen") == "point"
 
-    # [B] Bow
+    # [B] Bow (one word & with hi jet arm / hi jet ram)
     assert run_show.classify_voice_intent("bow") == "bow"
     assert run_show.classify_voice_intent("take a bow") == "bow"
     assert run_show.classify_voice_intent("gentle bow") == "bow"
-    assert run_show.classify_voice_intent("b") == "bow"
+    assert run_show.classify_voice_intent("hi jet arm bow") == "bow"
+    assert run_show.classify_voice_intent("hi jet ram bow") == "bow"
 
-    # [R] Replay
+    # [R] Replay (one word & with hi jet arm / hi jet ram)
     assert run_show.classify_voice_intent("replay") == "replay"
     assert run_show.classify_voice_intent("repeat") == "replay"
     assert run_show.classify_voice_intent("play again") == "replay"
-    assert run_show.classify_voice_intent("r") == "replay"
+    assert run_show.classify_voice_intent("hi jet arm replay") == "replay"
+    assert run_show.classify_voice_intent("hi jet ram replay") == "replay"
 
     # Next / Advance
     assert run_show.classify_voice_intent("next award") == "next"
     assert run_show.classify_voice_intent("next") == "next"
     assert run_show.classify_voice_intent("award") == "next"
+    assert run_show.classify_voice_intent("hi jet arm next award") == "next"
+    assert run_show.classify_voice_intent("hi jet ram next") == "next"
+
+    # Pure wake greeting
+    assert run_show.classify_voice_intent("hi jet arm") == "introduce"
+    assert run_show.classify_voice_intent("hello jetarm") == "introduce"
 
     # Stop
     assert run_show.classify_voice_intent("stop") == "stop"
     assert run_show.classify_voice_intent("quit") == "stop"
+    assert run_show.classify_voice_intent("hi jet arm stop") == "stop"
