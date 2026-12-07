@@ -82,26 +82,62 @@ def find_working_mic_device() -> Optional[object]:
 def classify_voice_intent(text: str) -> Optional[str]:
     """Classifies natural spoken text into stage commands."""
     t = f" {text.lower()} "
-    if any(w in t for w in (" next ", " award ", " continue ", " advance ", " next award ")):
-        return "next"
-    if any(w in t for w in (" replay ", " repeat ", " again ")):
-        return "replay"
-    if any(w in t for w in (" introduce ", " intro ", " welcome ", " hello ", " hi ")):
-        return "introduce"
-    if any(w in t for w in (" category ", " categories ")):
-        return "categories"
-    if " wave " in t:
-        return "wave"
-    if any(w in t for w in (" clap ", " applause ")):
-        return "clap"
-    if " drumroll " in t:
-        return "drumroll"
-    if " point " in t:
-        return "point"
-    if " bow " in t:
-        return "bow"
-    if any(w in t for w in (" stop ", " quit ", " exit ", " halt ")):
+
+    # Emergency halt takes top precedence
+    if any(w in t for w in (" stop ", " quit ", " exit ", " halt ", " emergency ")):
         return "stop"
+
+    # [W] Wave gesture commands
+    if any(w in t for w in (" wave ", " waving ", " wave hand ", " wave hello ", " say hello ", " hello jetarm ", " hi jetarm ")):
+        return "wave"
+
+    # [C] Clap / Applause gesture commands
+    if any(w in t for w in (" clap ", " clapping ", " applause ", " applaud ", " round of applause ")):
+        return "clap"
+
+    # [D] Drumroll gesture commands
+    if any(w in t for w in (" drumroll ", " drum roll ", " drumming ", " drum ", " tap table ", " tap ", " drum roll please ")):
+        return "drumroll"
+
+    # [P] Point Screen gesture commands
+    if any(w in t for w in (" point screen ", " point to screen ", " point at screen ", " point ", " pointing ", " look at screen ", " show screen ")):
+        return "point"
+
+    # [B] Bow gesture commands
+    if any(w in t for w in (" gentle bow ", " take a bow ", " bow ", " bowing ", " bow down ")):
+        return "bow"
+
+    # [R] Replay / Repeat award commands
+    if any(w in t for w in (" replay ", " repeat ", " play again ", " again ", " once more ", " repeat award ", " replay award ")):
+        return "replay"
+
+    # Introductions & Category Listing
+    if any(w in t for w in (" introduce ", " introduces ", " introduction ", " who are you ", " cohost ", " co host ")):
+        return "introduce"
+    if any(w in t for w in (" category ", " categories ", " category report ", " report categories ", " award categories ")):
+        return "categories"
+
+    # Advance to next award
+    if any(w in t for w in (" next award ", " next ", " award ", " continue ", " advance ", " go next ")):
+        return "next"
+
+    # Single-word or single-letter vocalizations ("w", "c", "d", "p", "b", "r")
+    words = text.lower().split()
+    if len(words) == 1:
+        w = words[0]
+        if w in ("w", "wave"):
+            return "wave"
+        if w in ("c", "clap"):
+            return "clap"
+        if w in ("d", "drum", "drumroll"):
+            return "drumroll"
+        if w in ("p", "point"):
+            return "point"
+        if w in ("b", "bow"):
+            return "bow"
+        if w in ("r", "replay", "repeat"):
+            return "replay"
+
     return None
 
 
@@ -292,7 +328,7 @@ def print_hud(sm: ShowStateMachine) -> None:
     print("\n" + "-" * 64)
     print("  Controls: [SPACE / ENTER / CLICKER] Next Cue  |  [R] Replay  |  [Q / ESC] Quit")
     print("  Gestures: [W] Wave  |  [C] Clap  |  [D] Drumroll  |  [P] Point Screen  |  [B] Bow")
-    print("  Voice:    Say 'next award' / 'next'  |  'wave'  |  'clap'  |  'introduce'")
+    print("  Voice:    Say 'next award' | 'wave' | 'clap' | 'drumroll' | 'point' | 'bow' | 'replay'")
     print("-" * 64 + "\n")
 
 
@@ -434,22 +470,31 @@ def run_show_loop(
             elif action == "next":
                 sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
             elif action == "replay":
-                logger.info("Replaying current award...")
+                logger.info("🎤 Voice Command Action: REPLAY")
                 sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
             elif action == "introduce":
+                logger.info("🎤 Voice Command Action: INTRODUCE")
                 audio.play_cue("cohost_intro", sm.manifest.cohost_intro)
                 sm.arm.wave()
             elif action == "categories":
+                logger.info("🎤 Voice Command Action: CATEGORIES")
                 audio.play_cue("award_categories_report", sm.manifest.category_report)
             elif action == "wave":
+                logger.info("🎤 Voice Command Gesture: [W] WAVE")
                 sm.arm.wave()
             elif action == "clap":
+                logger.info("🎤 Voice Command Gesture: [C] CLAP")
+                audio.play_sfx("applause")
                 sm.arm.clap()
             elif action == "drumroll":
+                logger.info("🎤 Voice Command Gesture: [D] DRUMROLL")
+                audio.play_sfx("drumroll")
                 sm.arm.drumroll_tap()
             elif action == "point":
+                logger.info("🎤 Voice Command Gesture: [P] POINT SCREEN")
                 sm.arm.point_screen()
             elif action == "bow":
+                logger.info("🎤 Voice Command Gesture: [B] BOW")
                 sm.arm.gentle_bow()
 
     except (KeyboardInterrupt, EOFError):

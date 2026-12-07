@@ -58,3 +58,50 @@ def test_next_award_plays_one_complete_award_in_manifest_order(tmp_path, monkeyp
     ]
     audio.play_cue.assert_called_once_with("award_categories_report", report, blocking=True)
     audio.stop.assert_called_once_with()
+
+
+def test_classify_voice_intent_gestures_and_replay():
+    # [W] Wave
+    assert run_show.classify_voice_intent("wave") == "wave"
+    assert run_show.classify_voice_intent("wave hand") == "wave"
+    assert run_show.classify_voice_intent("can you wave please") == "wave"
+    assert run_show.classify_voice_intent("w") == "wave"
+
+    # [C] Clap
+    assert run_show.classify_voice_intent("clap") == "clap"
+    assert run_show.classify_voice_intent("applause") == "clap"
+    assert run_show.classify_voice_intent("give a round of applause") == "clap"
+    assert run_show.classify_voice_intent("c") == "clap"
+
+    # [D] Drumroll
+    assert run_show.classify_voice_intent("drumroll") == "drumroll"
+    assert run_show.classify_voice_intent("drum roll please") == "drumroll"
+    assert run_show.classify_voice_intent("drum") == "drumroll"
+    assert run_show.classify_voice_intent("d") == "drumroll"
+
+    # [P] Point Screen
+    assert run_show.classify_voice_intent("point screen") == "point"
+    assert run_show.classify_voice_intent("point to screen") == "point"
+    assert run_show.classify_voice_intent("point") == "point"
+    assert run_show.classify_voice_intent("p") == "point"
+
+    # [B] Bow
+    assert run_show.classify_voice_intent("bow") == "bow"
+    assert run_show.classify_voice_intent("take a bow") == "bow"
+    assert run_show.classify_voice_intent("gentle bow") == "bow"
+    assert run_show.classify_voice_intent("b") == "bow"
+
+    # [R] Replay
+    assert run_show.classify_voice_intent("replay") == "replay"
+    assert run_show.classify_voice_intent("repeat") == "replay"
+    assert run_show.classify_voice_intent("play again") == "replay"
+    assert run_show.classify_voice_intent("r") == "replay"
+
+    # Next / Advance
+    assert run_show.classify_voice_intent("next award") == "next"
+    assert run_show.classify_voice_intent("next") == "next"
+    assert run_show.classify_voice_intent("award") == "next"
+
+    # Stop
+    assert run_show.classify_voice_intent("stop") == "stop"
+    assert run_show.classify_voice_intent("quit") == "stop"
