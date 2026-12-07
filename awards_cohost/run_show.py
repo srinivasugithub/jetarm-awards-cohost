@@ -15,6 +15,7 @@ import select
 import sys
 import time
 import threading
+import queue
 from typing import Optional
 
 # Ensure offline operation by default for neural models (e.g. Kokoro)
@@ -54,34 +55,35 @@ def find_default_voice_model() -> Optional[str]:
     return None
 
 
-def find_working_mic_device() -> Optional[int]:
-    """Finds preferred input microphone (prefers Hiwonder circular mic array / XFM-DP)."""
+def find_working_mic_device() -> Optional[object]:
+    """Finds preferred input microphone (prefers sysdefault for automatic ALSA rate conversion)."""
     try:
         import sounddevice as sd
         devices = sd.query_devices()
         for idx, d in enumerate(devices):
-            if d.get("max_input_channels", 0) > 0:
-                name = d.get("name", "").lower()
-                if "xfm" in name or "ring" in name:
-                    return idx
+            if d.get("max_input_channels", 0) > 0 and "sysdefault" in d.get("name", "").lower():
+                return idx
+        for idx, d in enumerate(devices):
+            if d.get("max_input_channels", 0) > 0 and ("usb" in d.get("name", "").lower() or "xfm" in d.get("name", "").lower()):
+                return idx
         def_in = sd.default.device[0]
         if def_in is not None and def_in >= 0:
             if sd.query_devices(def_in).get("max_input_channels", 0) > 0:
-                return None
+                return def_in
     except Exception:
         pass
     return None
 
 
 def _voice_listener_thread(
-    sm: ShowStateMachine,
     voice_model,
     audio: AudioPlayer,
     stop_event: threading.Event,
+    action_queue: "queue.Queue[str]",
     pulse_source: Optional[str] = None,
     mic_device: Optional[int] = None,
 ) -> None:
-    """Listens to microphone in background and triggers stage cues on recognized commands."""
+    """Continuously listens to microphone in background and pushes recognized cues to action_queue."""
     try:
         from vosk import KaldiRecognizer
         import sounddevice as sd
@@ -113,7 +115,17 @@ def _voice_listener_thread(
 
     dev = mic_device if mic_device is not None else find_working_mic_device()
     dev_str = f"device {dev}" if dev is not None else "default mic"
-    logger.info(f"🎤 Voice Recognition Active ({dev_str}): say 'next award' or 'next' to advance.")
+    logger.info(f"🎤 Voice Recognition Active ({dev_str}): listening continuously for 'next award'...")
+
+    audio_q: queue.Queue[bytes] = queue.Queue(maxsize=100)
+
+    def audio_callback(indata, frames, time_info, status):
+        # Drop incoming audio while JetArm is speaking so it doesn't self-trigger
+        if not audio.is_playing and not stop_event.is_set():
+            try:
+                audio_q.put_nowait(bytes(indata))
+            except queue.Full:
+                pass
 
     try:
         with sd.RawInputStream(
@@ -122,19 +134,19 @@ def _voice_listener_thread(
             device=dev,
             dtype="int16",
             channels=1,
-        ) as stream:
+            callback=audio_callback,
+        ):
             while not stop_event.is_set():
+                try:
+                    data = audio_q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+
                 if audio.is_playing:
-                    time.sleep(0.1)
                     recognizer.Reset()
                     continue
 
-                data, overflowed = stream.read(4000)
-                if overflowed:
-                    recognizer.Reset()
-                    continue
-
-                if recognizer.AcceptWaveform(bytes(data)):
+                if recognizer.AcceptWaveform(data):
                     res = json.loads(recognizer.Result())
                     text = res.get("text", "").strip().lower()
                     if not text or text == "[unk]":
@@ -142,31 +154,28 @@ def _voice_listener_thread(
                     logger.info(f"\n🎤 Heard Voice Cue: '{text}'")
 
                     if text in ("next award", "next"):
-                        sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
+                        action_queue.put("next")
                     elif text == "replay":
-                        logger.info("Replaying current award via voice...")
-                        sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
+                        action_queue.put("replay")
                     elif text in ("introduce", "introduces"):
-                        audio.play_cue("cohost_intro", sm.manifest.cohost_intro)
-                        sm.arm.wave()
+                        action_queue.put("introduce")
                     elif text in ("report the award categories", "categories"):
-                        audio.play_cue("award_categories_report", sm.manifest.category_report)
+                        action_queue.put("categories")
                     elif text == "wave":
-                        sm.arm.wave()
+                        action_queue.put("wave")
                     elif text in ("clap", "applause"):
-                        sm.arm.clap()
+                        action_queue.put("clap")
                     elif text == "drumroll":
-                        sm.arm.drumroll_tap()
+                        action_queue.put("drumroll")
                     elif text in ("point", "point screen"):
-                        sm.arm.point_screen()
+                        action_queue.put("point")
                     elif text == "bow":
-                        sm.arm.gentle_bow()
+                        action_queue.put("bow")
                     elif text in ("stop", "quit"):
-                        sm.emergency_reset()
-                        stop_event.set()
+                        action_queue.put("stop")
                         break
     except Exception as e:
-        logger.debug(f"Voice listener exited: {e}")
+        logger.error(f"Voice listener error: {e}")
 
 
 def run_voice_awards(manifest, audio_dir: str, model, audio: AudioPlayer, listen=None) -> None:
@@ -341,12 +350,13 @@ def run_show_loop(
         debounce_sec=0.35,
     )
 
+    action_queue: "queue.Queue[str]" = queue.Queue()
     stop_event = threading.Event()
     voice_thread = None
     if voice_model is not None:
         voice_thread = threading.Thread(
             target=_voice_listener_thread,
-            args=(sm, voice_model, audio, stop_event, pulse_source, mic_device),
+            args=(voice_model, audio, stop_event, action_queue, pulse_source, mic_device),
             daemon=True,
         )
         voice_thread.start()
@@ -367,39 +377,68 @@ def run_show_loop(
     try:
         is_tty = os.name == "posix" and sys.stdin.isatty()
         while sm.current_phase != ShowPhase.FINISHED and not stop_event.is_set():
-            if is_tty:
-                key = read_interactive_key(timeout=0.2)
-                if not key:
-                    continue
+            action = None
+            try:
+                action = action_queue.get_nowait()
+            except queue.Empty:
+                pass
 
-                if key in ("q", "\x03"):  # Quit or Ctrl-C
-                    sm.emergency_reset()
-                    break
-                elif key in (" ", "\r", "\n"):  # Clicker advance / Space / Enter
-                    sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
-                elif key == "r":  # Replay
-                    logger.info("Replaying current award...")
-                    sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
-                elif key == "w":  # Wave gesture
-                    arm.wave()
-                elif key == "c":  # Clap
-                    arm.clap()
-                elif key == "d":  # Drumroll
-                    arm.drumroll_tap()
-                elif key == "p":  # Point screen
-                    arm.point_screen()
-                elif key == "b":  # Bow
-                    arm.gentle_bow()
-            else:
-                line = input("Press [ENTER/CLICKER] or say 'next award' ('r' replay, 'q' quit): ").strip().lower()
-                if line == "q":
-                    sm.emergency_reset()
-                    break
-                elif line == "r":
-                    logger.info("Replaying current award...")
-                    sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
-                else:
-                    sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
+            if not action and is_tty:
+                key = read_interactive_key(timeout=0.1)
+                if key in ("q", "\x03"):
+                    action = "stop"
+                elif key in (" ", "\r", "\n"):
+                    action = "next"
+                elif key == "r":
+                    action = "replay"
+                elif key == "w":
+                    action = "wave"
+                elif key == "c":
+                    action = "clap"
+                elif key == "d":
+                    action = "drumroll"
+                elif key == "p":
+                    action = "point"
+                elif key == "b":
+                    action = "bow"
+
+            if not action and not is_tty:
+                rlist, _, _ = select.select([sys.stdin], [], [], 0.05)
+                if rlist:
+                    line = sys.stdin.readline().strip().lower()
+                    if line in ("q", "quit", "\x03"):
+                        action = "stop"
+                    elif line in ("", "next", " "):
+                        action = "next"
+                    elif line == "r":
+                        action = "replay"
+
+            if not action:
+                continue
+
+            if action == "stop":
+                sm.emergency_reset()
+                break
+            elif action == "next":
+                sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
+            elif action == "replay":
+                logger.info("Replaying current award...")
+                sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
+            elif action == "introduce":
+                audio.play_cue("cohost_intro", sm.manifest.cohost_intro)
+                sm.arm.wave()
+            elif action == "categories":
+                audio.play_cue("award_categories_report", sm.manifest.category_report)
+            elif action == "wave":
+                sm.arm.wave()
+            elif action == "clap":
+                sm.arm.clap()
+            elif action == "drumroll":
+                sm.arm.drumroll_tap()
+            elif action == "point":
+                sm.arm.point_screen()
+            elif action == "bow":
+                sm.arm.gentle_bow()
 
     except (KeyboardInterrupt, EOFError):
         sm.emergency_reset()
