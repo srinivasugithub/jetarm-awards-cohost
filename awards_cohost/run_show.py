@@ -56,15 +56,19 @@ def find_default_voice_model() -> Optional[str]:
 
 
 def find_working_mic_device() -> Optional[object]:
-    """Finds preferred input microphone (prefers sysdefault for automatic ALSA rate conversion)."""
+    """Finds preferred input microphone (prefers Hiwonder circular mic array XFM-DP, then sysdefault)."""
     try:
         import sounddevice as sd
         devices = sd.query_devices()
+        # 1. Prefer Hiwonder circular mic array (XFM-DP-V0.0.18 / ring_mic)
+        for idx, d in enumerate(devices):
+            if d.get("max_input_channels", 0) > 0:
+                name = d.get("name", "").lower()
+                if "xfm" in name or "ring" in name:
+                    return idx
+        # 2. Next prefer sysdefault / default
         for idx, d in enumerate(devices):
             if d.get("max_input_channels", 0) > 0 and "sysdefault" in d.get("name", "").lower():
-                return idx
-        for idx, d in enumerate(devices):
-            if d.get("max_input_channels", 0) > 0 and ("usb" in d.get("name", "").lower() or "xfm" in d.get("name", "").lower()):
                 return idx
         def_in = sd.default.device[0]
         if def_in is not None and def_in >= 0:
@@ -72,6 +76,32 @@ def find_working_mic_device() -> Optional[object]:
                 return def_in
     except Exception:
         pass
+    return None
+
+
+def classify_voice_intent(text: str) -> Optional[str]:
+    """Classifies natural spoken text into stage commands."""
+    t = f" {text.lower()} "
+    if any(w in t for w in (" next ", " award ", " continue ", " advance ", " next award ")):
+        return "next"
+    if any(w in t for w in (" replay ", " repeat ", " again ")):
+        return "replay"
+    if any(w in t for w in (" introduce ", " intro ", " welcome ", " hello ", " hi ")):
+        return "introduce"
+    if any(w in t for w in (" category ", " categories ")):
+        return "categories"
+    if " wave " in t:
+        return "wave"
+    if any(w in t for w in (" clap ", " applause ")):
+        return "clap"
+    if " drumroll " in t:
+        return "drumroll"
+    if " point " in t:
+        return "point"
+    if " bow " in t:
+        return "bow"
+    if any(w in t for w in (" stop ", " quit ", " exit ", " halt ")):
+        return "stop"
     return None
 
 
@@ -85,30 +115,17 @@ def _voice_listener_thread(
 ) -> None:
     """Continuously listens to microphone in background and pushes recognized cues to action_queue."""
     try:
-        from vosk import KaldiRecognizer
+        from vosk import KaldiRecognizer, SetLogLevel
         import sounddevice as sd
         import json
     except ImportError:
         logger.warning("Vosk or sounddevice not installed for live voice recognition.")
         return
 
-    expected_commands = [
-        "next award", "next",
-        "replay",
-        "introduce", "introduces",
-        "report the award categories", "categories",
-        "wave",
-        "clap", "applause",
-        "drumroll",
-        "point screen", "point",
-        "bow",
-        "stop", "quit",
-        "[unk]",
-    ]
-
+    SetLogLevel(-1)
     sample_rate = 16000
     try:
-        recognizer = KaldiRecognizer(voice_model, sample_rate, json.dumps(expected_commands))
+        recognizer = KaldiRecognizer(voice_model, sample_rate)
     except Exception as e:
         logger.warning(f"Failed to create KaldiRecognizer: {e}")
         return
@@ -138,7 +155,7 @@ def _voice_listener_thread(
         ):
             while not stop_event.is_set():
                 try:
-                    data = audio_q.get(timeout=0.2)
+                    data = audio_q.get(timeout=0.1)
                 except queue.Empty:
                     continue
 
@@ -146,34 +163,29 @@ def _voice_listener_thread(
                     recognizer.Reset()
                     continue
 
-                if recognizer.AcceptWaveform(data):
+                accepted = recognizer.AcceptWaveform(data)
+                if accepted:
                     res = json.loads(recognizer.Result())
-                    text = res.get("text", "").strip().lower()
-                    if not text or text == "[unk]":
-                        continue
-                    logger.info(f"\n🎤 Heard Voice Cue: '{text}'")
+                    text = res.get("text", "").strip()
+                else:
+                    res = json.loads(recognizer.PartialResult())
+                    text = res.get("partial", "").strip()
 
-                    if text in ("next award", "next"):
-                        action_queue.put("next")
-                    elif text == "replay":
-                        action_queue.put("replay")
-                    elif text in ("introduce", "introduces"):
-                        action_queue.put("introduce")
-                    elif text in ("report the award categories", "categories"):
-                        action_queue.put("categories")
-                    elif text == "wave":
-                        action_queue.put("wave")
-                    elif text in ("clap", "applause"):
-                        action_queue.put("clap")
-                    elif text == "drumroll":
-                        action_queue.put("drumroll")
-                    elif text in ("point", "point screen"):
-                        action_queue.put("point")
-                    elif text == "bow":
-                        action_queue.put("bow")
-                    elif text in ("stop", "quit"):
-                        action_queue.put("stop")
-                        break
+                if not text:
+                    continue
+
+                intent = classify_voice_intent(text)
+                if intent:
+                    logger.info(f"\n🎤 Recognized Voice Command: '{intent.upper()}' (heard '{text}')")
+                    recognizer.Reset()
+                    # Drain any remaining audio in queue to prevent double trigger
+                    while not audio_q.empty():
+                        try:
+                            audio_q.get_nowait()
+                        except queue.Empty:
+                            break
+                    action_queue.put(intent)
+                    time.sleep(0.3)
     except Exception as e:
         logger.error(f"Voice listener error: {e}")
 
@@ -518,27 +530,40 @@ def run_diagnostics(test_name: str, dry_run: bool, backend: str, tts_engine: str
             logger.warning("No Vosk speech model found on this system.")
             return
         try:
-            from vosk import Model, KaldiRecognizer
+            from vosk import Model, KaldiRecognizer, SetLogLevel
             import sounddevice as sd
             import json
 
+            SetLogLevel(-1)
             logger.info(f"Loading Vosk model from: {model_path}")
             model = Model(model_path)
-            rec = KaldiRecognizer(model, 16000, json.dumps(["next award", "next", "wave", "clap", "stop", "[unk]"]))
+            rec = KaldiRecognizer(model, 16000)
             dev = find_working_mic_device()
-            dev_str = f"device {dev}" if dev is not None else "default mic"
-            logger.info(f"Listening to mic ({dev_str}). Speak 'next award', 'wave', etc. (listening for 5s)...")
+            try:
+                dev_name = sd.query_devices(dev)["name"] if dev is not None else "system default"
+            except Exception:
+                dev_name = "default"
+            dev_str = f"device {dev} ({dev_name})" if dev is not None else "default mic"
+            logger.info(f"🎤 Listening to {dev_str}... Speak 'next award', 'wave', etc. (listening for 8s)...")
             with sd.RawInputStream(samplerate=16000, blocksize=4000, device=dev, dtype="int16", channels=1) as stream:
-                for _ in range(20):
+                for _ in range(32):
                     data, _ = stream.read(4000)
                     if rec.AcceptWaveform(bytes(data)):
                         res = json.loads(rec.Result())
-                        text = res.get("text", "")
+                        text = res.get("text", "").strip()
                         if text:
-                            logger.info(f"🎤 Heard: '{text}'")
-                final = json.loads(rec.FinalResult()).get("text", "")
+                            intent = classify_voice_intent(text)
+                            logger.info(f"🎤 Heard: '{text}' -> Intent: [{intent}]")
+                    else:
+                        partial = json.loads(rec.PartialResult()).get("partial", "").strip()
+                        if partial:
+                            intent = classify_voice_intent(partial)
+                            if intent:
+                                logger.info(f"🎤 Heard (partial): '{partial}' -> Intent: [{intent}]")
+                final = json.loads(rec.FinalResult()).get("text", "").strip()
                 if final:
-                    logger.info(f"🎤 Heard (final): '{final}'")
+                    intent = classify_voice_intent(final)
+                    logger.info(f"🎤 Heard (final): '{final}' -> Intent: [{intent}]")
             logger.info("Microphone test complete.")
         except Exception as e:
             logger.error(f"Microphone test error: {e}")
