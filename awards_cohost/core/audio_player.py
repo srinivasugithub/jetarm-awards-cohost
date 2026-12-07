@@ -332,10 +332,10 @@ class AudioPlayer:
 
         self.player_cmd = None
         if not self.mock_audio:
-            if shutil.which("ffplay"):
+            if shutil.which("aplay"):
+                self.player_cmd = ["aplay", "-q", "-D", "sysdefault"]
+            elif shutil.which("ffplay"):
                 self.player_cmd = ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet"]
-            elif shutil.which("aplay"):
-                self.player_cmd = ["aplay", "-q"]
             elif shutil.which("paplay"):
                 self.player_cmd = ["paplay"]
 
@@ -356,7 +356,10 @@ class AudioPlayer:
         try:
             self.is_playing = True
             cmd = self.player_cmd + [wav_path]
-            self._current_process = subprocess.Popen(cmd)
+            env = dict(os.environ)
+            env["SDL_AUDIODRIVER"] = "alsa"
+            env["AUDIODEV"] = "sysdefault"
+            self._current_process = subprocess.Popen(cmd, env=env)
             if blocking:
                 self._current_process.wait()
                 self.is_playing = False
@@ -401,7 +404,12 @@ class AudioPlayer:
 
         wav_path = os.path.join(self.cache_dir, f"{cue_key}.wav")
         if os.path.exists(wav_path):
-            return self.play_file(wav_path, blocking=blocking)
+            duration = get_wav_duration(wav_path)
+            # If the cached file is a short mock placeholder (<= 0.3s), don't play dummy beep;
+            # speak the actual text dynamically!
+            if self.mock_audio or duration > 0.3 or len(fallback_text.split()) <= 2:
+                return self.play_file(wav_path, blocking=blocking)
+            logger.info(f"Skipping mock WAV placeholder ({duration:.2f}s) for {cue_key}; speaking text dynamically.")
         return self.play_text(fallback_text, blocking=blocking)
 
     def stop(self) -> None:

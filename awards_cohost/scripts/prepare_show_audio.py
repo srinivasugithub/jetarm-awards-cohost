@@ -89,7 +89,7 @@ def synthesize_show_audio(
                         ffmpeg.extend(["-af", "atempo=0.80"])
                     subprocess.run([*ffmpeg, slowed_path], check=True)
                     os.replace(slowed_path, wav_path)
-            elif mock or (not openai_key and not _is_edge_tts_available()):
+            elif mock or (not openai_key and not _is_kokoro_available() and not _is_edge_tts_available()):
                 # Create offline mock WAV
                 logger.info(f"Synthesizing [MOCK]: {cue_key} -> '{text}'")
                 create_mock_wav(wav_path, duration_sec=0.25)
@@ -102,6 +102,18 @@ def synthesize_show_audio(
     logger.info(f"Generated {len(generated_files)} audio segments in: {output_dir}")
     return generated_files
 
+_KOKORO_PIPELINE = None
+
+def _is_kokoro_available() -> bool:
+    """Checks if kokoro and soundfile are installed."""
+    try:
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        import kokoro  # noqa: F401
+        import soundfile  # noqa: F401
+        return True
+    except Exception:
+        return False
+
 def _is_edge_tts_available() -> bool:
     """Checks if edge_tts library is installed."""
     try:
@@ -111,7 +123,8 @@ def _is_edge_tts_available() -> bool:
         return False
 
 def _synthesize_text_to_file(text: str, output_path: str, voice: str, openai_key: str | None = None) -> None:
-    """Invokes Edge-TTS or OpenAI TTS to render text to audio file."""
+    """Invokes Kokoro, OpenAI TTS, or Edge-TTS to render text to audio file."""
+    global _KOKORO_PIPELINE
     if openai_key:
         try:
             from openai import OpenAI
@@ -120,7 +133,29 @@ def _synthesize_text_to_file(text: str, output_path: str, voice: str, openai_key
             response.stream_to_file(output_path)
             return
         except Exception as e:
-            logger.warning(f"OpenAI TTS failed ({e}). Falling back to Edge-TTS or mock.")
+            logger.warning(f"OpenAI TTS failed ({e}). Falling back to Kokoro/Edge-TTS.")
+
+    if _is_kokoro_available():
+        try:
+            from kokoro import KPipeline
+            import soundfile as sf
+            import numpy as np
+
+            if _KOKORO_PIPELINE is None:
+                _KOKORO_PIPELINE = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")
+
+            chunks = []
+            for _, _, audio in _KOKORO_PIPELINE(text, voice="af_heart", speed=1.0):
+                if audio is not None:
+                    if hasattr(audio, "detach"):
+                        audio = audio.detach().cpu().numpy()
+                    chunks.append(np.asarray(audio, dtype="float32"))
+            if chunks:
+                combined = np.concatenate(chunks)
+                sf.write(output_path, combined, 24000)
+                return
+        except Exception as e:
+            logger.debug(f"Kokoro synthesis failed ({e}). Trying next fallback...")
 
     try:
         import asyncio
