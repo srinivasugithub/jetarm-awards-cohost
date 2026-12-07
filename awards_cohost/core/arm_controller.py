@@ -25,6 +25,11 @@ BUZZER_TOPIC = "/ros_robot_controller/set_buzzer"
 CLI_MIN_DURATION = 1.2
 BUZZER_FREQ = 1500
 
+try:
+    from ros_robot_controller.ros_robot_controller_sdk import Board
+except ImportError:
+    Board = None
+
 
 class ArmController:
     """
@@ -33,8 +38,9 @@ class ArmController:
       - /ros_robot_controller/bus_servo/set_position (ServosPosition)
       - /ros_robot_controller/set_buzzer (BuzzerState)
 
-    Supports two execution backends:
+    Supports execution backends:
       - "rclpy": Direct ROS 2 node publisher (fast, zero CLI latency, default for live).
+      - "board": Direct Hiwonder Board Python SDK over serial bus (/dev/ttyUSB0).
       - "cli": Subprocess fallback using `ros2 topic pub` when rclpy is unavailable.
       - Dry-run simulation mode for rehearsal without physical hardware.
     """
@@ -52,6 +58,7 @@ class ArmController:
         self._rclpy = None
         self.pub = None
         self.buzzer_pub = None
+        self.board = None
         self._ServoPosition = None
         self._ServosPosition = None
         self._BuzzerState = None
@@ -64,7 +71,22 @@ class ArmController:
             self._init_hardware()
 
     def _init_hardware(self) -> None:
-        """Initializes ROS 2 connection to JetArm robot controller."""
+        """Initializes ROS 2 or Board connection to JetArm robot controller."""
+        if self.backend == "board":
+            if Board is not None:
+                try:
+                    self.board = Board()
+                    self.is_connected = True
+                    logger.info("JetArm hardware connected directly via Board SDK.")
+                    return
+                except Exception as e:
+                    logger.warning(f"Board SDK connection failed: {e}")
+            else:
+                logger.warning("Board SDK not available on this machine.")
+            self.dry_run = True
+            self.is_connected = False
+            return
+
         if self.backend == "cli":
             if not shutil.which("ros2"):
                 logger.warning("'ros2' command not found. Defaulting to dry-run mode.")
@@ -99,10 +121,16 @@ class ArmController:
                 self.buzzer_pub = self.node.create_publisher(BuzzerState, BUZZER_TOPIC, 1)
 
             client = self.node.create_client(Trigger, "/ros_robot_controller/init_finish")
-            if not client.wait_for_service(timeout_sec=3.0):
+            if not client.wait_for_service(timeout_sec=2.0):
                 logger.warning(
                     "Servo controller service not found. Is 'ros2 launch sdk jetarm_sdk.launch.py' running?"
                 )
+                if Board is not None:
+                    try:
+                        self.board = Board()
+                        logger.info("Initialized Board SDK as direct hardware fallback.")
+                    except Exception as be:
+                        logger.warning(f"Board SDK fallback connection failed: {be}")
             else:
                 logger.info("JetArm servo controller service verified.")
 
@@ -110,13 +138,22 @@ class ArmController:
             logger.info("Successfully connected to JetArm via ROS 2 rclpy node.")
 
         except Exception as e:
-            logger.warning(f"rclpy initialization failed ({e}). Checking for 'ros2' CLI fallback...")
+            logger.warning(f"rclpy initialization failed ({e}). Checking for Board SDK fallback...")
+            if Board is not None:
+                try:
+                    self.board = Board()
+                    self.backend = "board"
+                    self.is_connected = True
+                    logger.info("Connected to JetArm hardware via Board SDK.")
+                    return
+                except Exception as be:
+                    logger.warning(f"Board SDK fallback failed: {be}")
             if shutil.which("ros2"):
                 self.backend = "cli"
                 self.is_connected = True
                 logger.info("Fell back to 'ros2' CLI backend.")
             else:
-                logger.warning("No ROS 2 toolchain available. Defaulting to dry-run mode.")
+                logger.warning("No ROS 2 or Board toolchain available. Defaulting to dry-run mode.")
                 self.dry_run = True
                 self.is_connected = False
 
@@ -137,7 +174,10 @@ class ArmController:
             return
 
         t0 = time.monotonic()
-        if self.backend == "cli":
+        if self.backend == "board" or (self.board is not None and not self.pub):
+            positions = [[i, int(p)] for i, p in clamped_pose.items()]
+            self.board.bus_servo_set_position(duration_sec, positions)
+        elif self.backend == "cli":
             d = max(float(duration_sec), CLI_MIN_DURATION)
             items = ", ".join(f"{{id: {i}, position: {int(p)}}}" for i, p in clamped_pose.items())
             yaml_payload = f"{{duration: {d}, position: [{items}]}}"
@@ -153,13 +193,20 @@ class ArmController:
                 check=False,
             )
         else:
-            try:
-                msg = self._ServosPosition()
-                msg.duration = float(duration_sec)
-                msg.position = [self._ServoPosition(id=i, position=int(p)) for i, p in clamped_pose.items()]
-                self.pub.publish(msg)
-            except Exception as e:
-                logger.error(f"Failed to publish servo positions: {e}")
+            if self.board is not None:
+                try:
+                    positions = [[i, int(p)] for i, p in clamped_pose.items()]
+                    self.board.bus_servo_set_position(duration_sec, positions)
+                except Exception as e:
+                    logger.debug(f"Board move error: {e}")
+            if self.pub:
+                try:
+                    msg = self._ServosPosition()
+                    msg.duration = float(duration_sec)
+                    msg.position = [self._ServoPosition(id=i, position=int(p)) for i, p in clamped_pose.items()]
+                    self.pub.publish(msg)
+                except Exception as e:
+                    logger.error(f"Failed to publish servo positions: {e}")
 
         elapsed = time.monotonic() - t0
         remaining = duration_sec - elapsed
@@ -171,7 +218,17 @@ class ArmController:
         if self.dry_run or not self.is_connected:
             logger.debug(f"[dry run] send {pose} over {duration_sec:.2f}s")
             return
+        if self.backend == "board" or (self.board is not None and not self.pub):
+            positions = [[i, int(clamp_servo(p))] for i, p in pose.items()]
+            self.board.bus_servo_set_position(duration_sec, positions)
+            return
         if self.backend == "rclpy" and self.pub:
+            if self.board is not None:
+                try:
+                    positions = [[i, int(clamp_servo(p))] for i, p in pose.items()]
+                    self.board.bus_servo_set_position(duration_sec, positions)
+                except Exception:
+                    pass
             msg = self._ServosPosition()
             msg.duration = float(duration_sec)
             msg.position = [self._ServoPosition(id=i, position=clamp_servo(p)) for i, p in pose.items()]
@@ -184,21 +241,29 @@ class ArmController:
         Triggers the arm's onboard hardware buzzer.
         Returns timestamp when published, or None if buzzer is unavailable.
         """
-        if self.dry_run or not self.is_connected or self.buzzer_pub is None:
+        if self.dry_run or not self.is_connected:
             logger.debug(f"[buzzer] beep freq={freq}Hz repeat={repeat}")
             return None
-        try:
-            msg = self._BuzzerState()
-            msg.freq = int(freq)
-            msg.on_time = float(on_time)
-            msg.off_time = float(off_time)
-            msg.repeat = int(repeat)
-            t0 = time.monotonic()
-            self.buzzer_pub.publish(msg)
-            return t0
-        except Exception as e:
-            logger.warning(f"Buzzer trigger failed: {e}")
-            return None
+        t0 = time.monotonic()
+        beeped = False
+        if self.board is not None:
+            try:
+                self.board.set_buzzer(freq, on_time, off_time, repeat)
+                beeped = True
+            except Exception as e:
+                logger.debug(f"Board buzzer error: {e}")
+        if self.buzzer_pub is not None:
+            try:
+                msg = self._BuzzerState()
+                msg.freq = int(freq)
+                msg.on_time = float(on_time)
+                msg.off_time = float(off_time)
+                msg.repeat = int(repeat)
+                self.buzzer_pub.publish(msg)
+                beeped = True
+            except Exception as e:
+                logger.warning(f"Buzzer trigger failed: {e}")
+        return t0 if beeped else None
 
     # ----------------- Stage Gesture Choreographies -----------------
 

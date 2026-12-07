@@ -53,5 +53,5 @@ def test_load_default_config_manifest():
     default_path = os.path.abspath(os.path.join(current_dir, "..", "config", "awards_show.yaml"))
     assert os.path.exists(default_path)
     manifest = load_manifest(default_path)
-    assert len(manifest.awards) == 3
-    assert manifest.awards[0].category == "The Midnight Bug Hunter"
+    assert len(manifest.awards) == 10
+    assert manifest.awards[0].category == "UNO Runner-up"

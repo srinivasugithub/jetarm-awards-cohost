@@ -348,7 +348,7 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Rehearsal simulation mode (arm does not move)")
     parser.add_argument("--live", action="store_true", help="Connect to physical JetArm hardware over ROS 2")
     parser.add_argument("--hardware", action="store_true", help="Alias for --live")
-    parser.add_argument("--backend", choices=["rclpy", "cli", "mock"], default="rclpy", help="ROS 2 backend (rclpy or cli)")
+    parser.add_argument("--backend", choices=["rclpy", "cli", "board", "mock"], default="rclpy", help="ROS 2 or Board backend (rclpy, board, or cli)")
     parser.add_argument("--tts", choices=["auto", "kokoro", "espeak", "mock"], default="auto", help="Text-to-speech engine")
     parser.add_argument("--no-sfx", action="store_true", help="Disable sound effects")
     parser.add_argument("--auto-advance", action="store_true", help="Auto-advance cues for automated rehearsal/testing")

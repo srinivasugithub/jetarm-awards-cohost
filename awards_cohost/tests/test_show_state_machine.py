@@ -67,7 +67,7 @@ awards:
 def test_state_machine_multiple_awards(tmp_path):
     config_path = os.path.abspath(os.path.join(current_dir, "..", "config", "awards_show.yaml"))
     manifest = load_manifest(config_path)
-    assert len(manifest.awards) == 3
+    assert len(manifest.awards) == 10
     
     arm = ArmController(dry_run=True)
     audio = AudioPlayer(cache_dir=str(tmp_path), mock_audio=True)
