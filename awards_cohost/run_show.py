@@ -142,13 +142,10 @@ def _voice_listener_thread(
                     logger.info(f"\n🎤 Heard Voice Cue: '{text}'")
 
                     if text in ("next award", "next"):
-                        sm.trigger_advance()
-                        print_hud(sm)
+                        sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
                     elif text == "replay":
                         logger.info("Replaying current award via voice...")
-                        sm.current_phase = ShowPhase.IDLE
-                        sm.trigger_advance()
-                        print_hud(sm)
+                        sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
                     elif text in ("introduce", "introduces"):
                         audio.play_cue("cohost_intro", sm.manifest.cohost_intro)
                         sm.arm.wave()
@@ -359,9 +356,8 @@ def run_show_loop(
     if auto_advance:
         logger.info(f"--- AUTO-REHEARSAL MODE ACTIVE (Delay: {rehearse_delay}s) ---")
         while sm.current_phase != ShowPhase.FINISHED:
+            sm.play_full_award(delay_sec=rehearse_delay, callback=lambda: print_hud(sm))
             time.sleep(rehearse_delay)
-            sm.trigger_advance()
-            print_hud(sm)
         logger.info("Auto-rehearsal complete!")
         stop_event.set()
         arm.close()
@@ -380,13 +376,10 @@ def run_show_loop(
                     sm.emergency_reset()
                     break
                 elif key in (" ", "\r", "\n"):  # Clicker advance / Space / Enter
-                    sm.trigger_advance()
-                    print_hud(sm)
+                    sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
                 elif key == "r":  # Replay
                     logger.info("Replaying current award...")
-                    sm.current_phase = ShowPhase.IDLE
-                    sm.trigger_advance()
-                    print_hud(sm)
+                    sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
                 elif key == "w":  # Wave gesture
                     arm.wave()
                 elif key == "c":  # Clap
@@ -404,11 +397,9 @@ def run_show_loop(
                     break
                 elif line == "r":
                     logger.info("Replaying current award...")
-                    sm.current_phase = ShowPhase.IDLE
-                    sm.trigger_advance()
+                    sm.replay_current_award(delay_sec=1.0, callback=lambda: print_hud(sm))
                 else:
-                    sm.trigger_advance()
-                print_hud(sm)
+                    sm.play_full_award(delay_sec=1.0, callback=lambda: print_hud(sm))
 
     except (KeyboardInterrupt, EOFError):
         sm.emergency_reset()

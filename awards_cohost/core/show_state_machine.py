@@ -48,6 +48,7 @@ class ShowStateMachine:
         self.current_phase: ShowPhase = ShowPhase.IDLE
         self._last_trigger_time: float = 0.0
         self._action_threads: list[threading.Thread] = []
+        self._abort = threading.Event()
 
     @property
     def current_award(self) -> Optional[AwardItem]:
@@ -87,7 +88,78 @@ class ShowStateMachine:
 
         return self.current_phase
 
-    def _transition_to(self, phase: ShowPhase) -> None:
+    def play_full_award(
+        self,
+        delay_sec: float = 1.0,
+        callback: Optional[object] = None,
+    ) -> ShowPhase:
+        """
+        Announces the entire sequence for the award:
+        INTRO -> SUSPENSE -> REVEAL -> OUTRO
+        with small delays between phases, then stops at OUTRO awaiting the next award.
+        """
+        self._abort.clear()
+
+        if self.current_phase == ShowPhase.FINISHED:
+            return self.current_phase
+
+        if self.current_phase == ShowPhase.OUTRO:
+            if self.current_award_index + 1 < len(self.manifest.awards):
+                self.current_award_index += 1
+                self.current_phase = ShowPhase.IDLE
+            else:
+                self._transition_to(ShowPhase.FINISHED, blocking=True)
+                if callable(callback):
+                    callback()
+                return self.current_phase
+
+        # Phase 1: INTRO
+        self._transition_to(ShowPhase.INTRO, blocking=True)
+        if callable(callback):
+            callback()
+        if self._abort.is_set():
+            return self.current_phase
+        time.sleep(delay_sec)
+
+        # Phase 2: SUSPENSE
+        if self._abort.is_set():
+            return self.current_phase
+        self._transition_to(ShowPhase.SUSPENSE, blocking=True)
+        if callable(callback):
+            callback()
+        if self._abort.is_set():
+            return self.current_phase
+        time.sleep(delay_sec)
+
+        # Phase 3: REVEAL
+        if self._abort.is_set():
+            return self.current_phase
+        self._transition_to(ShowPhase.REVEAL, blocking=True)
+        if callable(callback):
+            callback()
+        if self._abort.is_set():
+            return self.current_phase
+        time.sleep(delay_sec)
+
+        # Phase 4: OUTRO
+        if self._abort.is_set():
+            return self.current_phase
+        self._transition_to(ShowPhase.OUTRO, blocking=True)
+        if callable(callback):
+            callback()
+
+        return self.current_phase
+
+    def replay_current_award(
+        self,
+        delay_sec: float = 1.0,
+        callback: Optional[object] = None,
+    ) -> ShowPhase:
+        """Replays the current award from INTRO through OUTRO."""
+        self.current_phase = ShowPhase.IDLE
+        return self.play_full_award(delay_sec=delay_sec, callback=callback)
+
+    def _transition_to(self, phase: ShowPhase, blocking: bool = False) -> None:
         """Executes coordinated speech and gesture actions for each phase."""
         self.current_phase = phase
         award = self.current_award
@@ -103,7 +175,7 @@ class ShowStateMachine:
             else:
                 self.arm.play_gesture(gesture_name)
 
-            self.audio.play_cue(cue_key, text, sfx=sfx, blocking=False)
+            self.audio.play_cue(cue_key, text, sfx=sfx, blocking=blocking)
 
         if phase == ShowPhase.INTRO:
             logger.info(f"\n=== [AWARD #{award.id}: {award.category}] ===")
@@ -130,6 +202,7 @@ class ShowStateMachine:
 
     def emergency_reset(self) -> None:
         """Halts audio and resets arm to neutral pose."""
+        self._abort.set()
         self.audio.stop()
         self.arm.emergency_stop()
         self.current_phase = ShowPhase.IDLE

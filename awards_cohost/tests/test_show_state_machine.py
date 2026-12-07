@@ -97,3 +97,25 @@ def test_state_machine_emergency_reset(tmp_path):
     sm.emergency_reset()
     assert sm.current_phase == ShowPhase.IDLE
     assert arm.current_gesture == "IDLE_ATTENTIVE"
+
+def test_play_full_award_continuous(tmp_path):
+    config_path = os.path.abspath(os.path.join(current_dir, "..", "config", "awards_show.yaml"))
+    manifest = load_manifest(config_path)
+    arm = ArmController(dry_run=True)
+    audio = AudioPlayer(cache_dir=str(tmp_path), mock_audio=True)
+    sm = ShowStateMachine(manifest=manifest, arm=arm, audio=audio)
+
+    phases_seen = []
+    # Play Award 1 fully
+    final_phase = sm.play_full_award(delay_sec=0.01, callback=lambda: phases_seen.append(sm.current_phase))
+    assert final_phase == ShowPhase.OUTRO
+    assert sm.current_award_index == 0
+    assert ShowPhase.INTRO in phases_seen
+    assert ShowPhase.SUSPENSE in phases_seen
+    assert ShowPhase.REVEAL in phases_seen
+    assert ShowPhase.OUTRO in phases_seen
+
+    # Trigger next: Plays Award 2 fully
+    final_phase_2 = sm.play_full_award(delay_sec=0.01)
+    assert final_phase_2 == ShowPhase.OUTRO
+    assert sm.current_award_index == 1
