@@ -28,7 +28,7 @@ if parent_dir not in sys.path:
     sys.path.insert(0, parent_dir)
 
 from awards_cohost.core.arm_controller import ArmController
-from awards_cohost.core.audio_player import AudioPlayer, SoundFX, Voice
+from awards_cohost.core.audio_player import AudioPlayer, SoundFX, Voice, find_working_speaker_device
 from awards_cohost.core.manifest_parser import load_manifest
 from awards_cohost.core.show_state_machine import ShowPhase, ShowStateMachine
 from awards_cohost.core.voice_cues import (
@@ -38,6 +38,143 @@ from awards_cohost.gestures.stage_gestures import GESTURE_POSES
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("ShowRunner")
+
+
+def find_task_related_processes() -> list[tuple[int, str]]:
+    """Identifies any other running instances of run_show.py or conflicting show scripts."""
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
+    conflicts = []
+    if not os.path.exists("/proc"):
+        return conflicts
+    for p in os.listdir("/proc"):
+        if not p.isdigit():
+            continue
+        pid_int = int(p)
+        if pid_int in (my_pid, my_ppid):
+            continue
+        try:
+            with open(f"/proc/{p}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+            # Only match actual Python runners executing run_show.py or robot scripts
+            if "python" in cmd and ("run_show.py" in cmd or "jetarm_buddy" in cmd):
+                conflicts.append((pid_int, cmd))
+        except (OSError, PermissionError):
+            pass
+    return conflicts
+
+
+def find_processes_using_file(target_path: str) -> list[tuple[int, str]]:
+    """Finds processes holding open file descriptors to target_path or its realpath."""
+    if not os.path.exists(target_path) or not os.path.exists("/proc"):
+        return []
+    real_target = os.path.realpath(target_path)
+    my_pid = os.getpid()
+    matches = []
+    for p in os.listdir("/proc"):
+        if not p.isdigit() or int(p) == my_pid:
+            continue
+        fd_dir = f"/proc/{p}/fd"
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    dest = os.path.realpath(os.path.join(fd_dir, fd))
+                    if dest == real_target or dest == target_path:
+                        with open(f"/proc/{p}/cmdline", "rb") as f:
+                            cmd = f.read().replace(b"\0", b" ").decode("utf-8", errors="replace").strip()
+                        matches.append((int(p), cmd))
+                        break
+                except (OSError, PermissionError):
+                    pass
+        except (OSError, PermissionError):
+            pass
+    return matches
+
+
+def check_hardware_readiness(is_live: bool, voice_enabled: bool) -> bool:
+    """
+    Pre-flight diagnostic check:
+    Verifies that microphone, speaker, motor controller serial bus, and voice model
+    are available and not locked by another process. If busy or conflicting, displays
+    the exact PID and command line of the conflicting process.
+    """
+    print("=" * 64)
+    print("  🔍 PRE-FLIGHT HARDWARE READINESS CHECK")
+    print("=" * 64)
+
+    all_ready = True
+
+    # 1. Task-related process conflict check
+    task_conflicts = find_task_related_processes()
+    if task_conflicts:
+        all_ready = False
+        print("  ❌ TASK CONFLICT: Another show runner process is currently running!")
+        for pid, cmd in task_conflicts:
+            print(f"     -> PID {pid}: {cmd}")
+        print("     Tip: Run 'pkill -f run_show.py' or 'kill -9 <PID>' before starting.\n")
+    else:
+        print("  [✓] Show Process:      CLEAN (No conflicting run_show processes)")
+
+    # 2. Arm Motors & Serial Bus
+    if is_live:
+        serial_dev = "/dev/ttyUSB0"
+        if os.path.exists(serial_dev):
+            dev_users = find_processes_using_file(serial_dev)
+            conflicts = [u for u in dev_users if "run_show.py" in u[1] or "jetarm_buddy" in u[1]]
+            if conflicts:
+                all_ready = False
+                print(f"  ❌ MOTORS / SERIAL:   CONFLICT on {serial_dev}!")
+                for pid, cmd in conflicts:
+                    print(f"     -> Locked by PID {pid}: {cmd}")
+            else:
+                user_info = f" (driver PID {dev_users[0][0]})" if dev_users else ""
+                print(f"  [✓] Motors / Bus:      READY ({serial_dev} detected{user_info})")
+        else:
+            print(f"  ⚠️  Motors / Bus:      NOTICE ({serial_dev} not found; verify USB cable & 12V power)")
+    else:
+        print("  [✓] Motors / Bus:      SIMULATION (Dry-run mode active)")
+
+    # 3. Speaker Output
+    speaker_dev = find_working_speaker_device()
+    try:
+        import sounddevice as sd
+        dev_name = sd.query_devices(speaker_dev)["name"] if speaker_dev is not None else "sysdefault"
+        print(f"  [✓] Speaker Output:    READY ({dev_name})")
+    except Exception as e:
+        print(f"  ⚠️  Speaker Output:    WARNING ({e})")
+
+    # 4. Microphone Input
+    if voice_enabled:
+        mic_dev = find_working_mic_device()
+        try:
+            import sounddevice as sd
+            dev_name = sd.query_devices(mic_dev)["name"] if mic_dev is not None else "sysdefault"
+            # Check for conflicting processes holding audio capture nodes
+            snd_capture_users = []
+            if os.path.exists("/dev/snd"):
+                for snd_file in os.listdir("/dev/snd"):
+                    if snd_file.endswith("c"):
+                        snd_capture_users.extend(find_processes_using_file(f"/dev/snd/{snd_file}"))
+            conflicting_mics = [u for u in snd_capture_users if "run_show.py" in u[1] or "jetarm_buddy" in u[1]]
+            if conflicting_mics:
+                all_ready = False
+                print("  ❌ MICROPHONE:         LOCKED by conflicting process!")
+                for pid, cmd in conflicting_mics:
+                    print(f"     -> Locked by PID {pid}: {cmd}")
+            else:
+                print(f"  [✓] Microphone Input:  READY ({dev_name})")
+        except Exception as e:
+            print(f"  ⚠️  Microphone Input:  WARNING ({e})")
+
+        # 5. Speech Model
+        model_path = find_default_voice_model()
+        if model_path and os.path.isdir(model_path):
+            print(f"  [✓] Speech Model:      READY ({os.path.basename(model_path)})")
+        else:
+            print("  ⚠️  Speech Model:      NOT FOUND (Voice commands will be disabled)")
+
+    print("=" * 64 + "\n")
+    return all_ready
 
 
 def find_default_voice_model() -> Optional[str]:
@@ -658,8 +795,14 @@ def main():
         run_diagnostics(args.test, dry_run=dry_run, backend=args.backend, tts_engine=args.tts)
         return
 
-    voice_model = None
     voice_enabled = args.voice if args.voice is not None else True
+
+    # Pre-flight Hardware Readiness Check
+    ready = check_hardware_readiness(is_live=is_live, voice_enabled=voice_enabled)
+    if not ready:
+        logger.warning("⚠️  Pre-flight check detected hardware or process conflicts. See above for details.")
+
+    voice_model = None
     if voice_enabled and not args.auto_advance:
         model_path = args.voice_model or find_default_voice_model()
         if model_path and os.path.isdir(model_path):
