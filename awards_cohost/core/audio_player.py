@@ -148,6 +148,33 @@ SFX_BUILDERS = {
 }
 
 
+def find_working_speaker_device() -> Optional[int]:
+    """Finds an audio output device with available channels (prefers sysdefault for automatic ALSA resampling)."""
+    try:
+        import sounddevice as sd
+        devices = sd.query_devices()
+        # Prefer sysdefault which has automatic rate conversion
+        for idx, d in enumerate(devices):
+            if d.get("max_output_channels", 0) > 0 and "sysdefault" in d.get("name", "").lower():
+                return idx
+        # Next check default output device
+        default_out = sd.default.device[1]
+        if default_out is not None and default_out >= 0:
+            dev = sd.query_devices(default_out)
+            if dev.get("max_output_channels", 0) > 0:
+                return default_out
+        # Next prefer USB Audio or any device with output channels
+        for idx, d in enumerate(devices):
+            if d.get("max_output_channels", 0) > 0 and "usb" in d.get("name", "").lower():
+                return idx
+        for idx, d in enumerate(devices):
+            if d.get("max_output_channels", 0) > 0:
+                return idx
+    except Exception:
+        pass
+    return None
+
+
 class SoundFX:
     """Generates and plays stage sound effects (drumroll, applause, fanfare, beep)."""
 
@@ -171,7 +198,8 @@ class SoundFX:
                 audio = builder()
                 self.cache[name] = audio
             logger.info(f"Playing SFX [{name}]")
-            sd.play(audio, samplerate=SFX_RATE)
+            speaker_dev = find_working_speaker_device()
+            sd.play(audio, samplerate=SFX_RATE, device=speaker_dev)
             if wait:
                 sd.wait()
         except Exception as e:
@@ -188,11 +216,15 @@ class Voice:
         self.kokoro_lock = threading.Lock()
 
         if engine in ("auto", "kokoro"):
+            # Set HF_HUB_OFFLINE to prevent hanging if running on stage without internet
+            if "HF_HUB_OFFLINE" not in os.environ:
+                os.environ["HF_HUB_OFFLINE"] = "1"
             try:
                 from kokoro import KPipeline
-                self.kokoro = KPipeline(lang_code="a")
-                logger.info("Voice engine: Kokoro neural TTS initialized.")
-            except Exception:
+                self.kokoro = KPipeline(lang_code="a", repo_id="hexgrad/Kokoro-82M")
+                logger.info("Voice engine: Kokoro neural TTS initialized from local cache.")
+            except Exception as e:
+                logger.debug(f"Kokoro initialization failed ({e}).")
                 if engine == "kokoro":
                     logger.warning("Kokoro requested but unavailable; falling back to espeak.")
 
@@ -240,8 +272,10 @@ class Voice:
         combined = np.concatenate(chunks)
         duration = len(combined) / 24000.0
 
+        speaker_dev = find_working_speaker_device()
+
         def _play():
-            sd.play(combined, samplerate=24000)
+            sd.play(combined, samplerate=24000, device=speaker_dev)
             if blocking:
                 sd.wait()
 

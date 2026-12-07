@@ -15,6 +15,9 @@ import select
 import sys
 import time
 
+# Ensure offline operation by default for neural models (e.g. Kokoro)
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.abspath(os.path.join(current_dir, ".."))
 if parent_dir not in sys.path:

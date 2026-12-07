@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import sys
 
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
 # Ensure repository root is on sys.path
 repo_root = os.path.dirname(os.path.abspath(__file__))
 if repo_root not in sys.path:
