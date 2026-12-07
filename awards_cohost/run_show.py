@@ -14,6 +14,8 @@ import os
 import select
 import sys
 import time
+import threading
+from typing import Optional
 
 # Ensure offline operation by default for neural models (e.g. Kokoro)
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -34,6 +36,140 @@ from awards_cohost.gestures.stage_gestures import GESTURE_POSES
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger("ShowRunner")
+
+
+def find_default_voice_model() -> Optional[str]:
+    """Auto-detects unpacked Vosk model directory on system or Jetson."""
+    candidates = [
+        "/home/ubuntu/roadshow_bot/vosk-model-small-en-us-0.15",
+        "/home/ubuntu/aqu2kor/vosk-model-small-en-us-0.15",
+        os.path.expanduser("~/jetarm-voice-test/vosk-model-small-en-us-0.15"),
+        os.path.expanduser("~/vosk-model-small-en-us-0.15"),
+        os.path.join(parent_dir, "vosk-model-small-en-us-0.15"),
+        os.path.join(current_dir, "vosk-model-small-en-us-0.15"),
+    ]
+    for c in candidates:
+        if os.path.isdir(c):
+            return c
+    return None
+
+
+def find_working_mic_device() -> Optional[int]:
+    """Finds preferred input microphone (prefers Hiwonder circular mic array / XFM-DP)."""
+    try:
+        import sounddevice as sd
+        devices = sd.query_devices()
+        for idx, d in enumerate(devices):
+            if d.get("max_input_channels", 0) > 0:
+                name = d.get("name", "").lower()
+                if "xfm" in name or "ring" in name:
+                    return idx
+        def_in = sd.default.device[0]
+        if def_in is not None and def_in >= 0:
+            if sd.query_devices(def_in).get("max_input_channels", 0) > 0:
+                return None
+    except Exception:
+        pass
+    return None
+
+
+def _voice_listener_thread(
+    sm: ShowStateMachine,
+    voice_model,
+    audio: AudioPlayer,
+    stop_event: threading.Event,
+    pulse_source: Optional[str] = None,
+    mic_device: Optional[int] = None,
+) -> None:
+    """Listens to microphone in background and triggers stage cues on recognized commands."""
+    try:
+        from vosk import KaldiRecognizer
+        import sounddevice as sd
+        import json
+    except ImportError:
+        logger.warning("Vosk or sounddevice not installed for live voice recognition.")
+        return
+
+    expected_commands = [
+        "next award", "next",
+        "replay",
+        "introduce", "introduces",
+        "report the award categories", "categories",
+        "wave",
+        "clap", "applause",
+        "drumroll",
+        "point screen", "point",
+        "bow",
+        "stop", "quit",
+        "[unk]",
+    ]
+
+    sample_rate = 16000
+    try:
+        recognizer = KaldiRecognizer(voice_model, sample_rate, json.dumps(expected_commands))
+    except Exception as e:
+        logger.warning(f"Failed to create KaldiRecognizer: {e}")
+        return
+
+    dev = mic_device if mic_device is not None else find_working_mic_device()
+    dev_str = f"device {dev}" if dev is not None else "default mic"
+    logger.info(f"🎤 Voice Recognition Active ({dev_str}): say 'next award' or 'next' to advance.")
+
+    try:
+        with sd.RawInputStream(
+            samplerate=sample_rate,
+            blocksize=4000,
+            device=dev,
+            dtype="int16",
+            channels=1,
+        ) as stream:
+            while not stop_event.is_set():
+                if audio.is_playing:
+                    time.sleep(0.1)
+                    recognizer.Reset()
+                    continue
+
+                data, overflowed = stream.read(4000)
+                if overflowed:
+                    recognizer.Reset()
+                    continue
+
+                if recognizer.AcceptWaveform(bytes(data)):
+                    res = json.loads(recognizer.Result())
+                    text = res.get("text", "").strip().lower()
+                    if not text or text == "[unk]":
+                        continue
+                    logger.info(f"\n🎤 Heard Voice Cue: '{text}'")
+
+                    if text in ("next award", "next"):
+                        sm.trigger_advance()
+                        print_hud(sm)
+                    elif text == "replay":
+                        logger.info("Replaying current award via voice...")
+                        sm.current_phase = ShowPhase.IDLE
+                        sm.trigger_advance()
+                        print_hud(sm)
+                    elif text in ("introduce", "introduces"):
+                        audio.play_cue("cohost_intro", sm.manifest.cohost_intro)
+                        sm.arm.wave()
+                    elif text in ("report the award categories", "categories"):
+                        audio.play_cue("award_categories_report", sm.manifest.category_report)
+                    elif text == "wave":
+                        sm.arm.wave()
+                    elif text in ("clap", "applause"):
+                        sm.arm.clap()
+                    elif text == "drumroll":
+                        sm.arm.drumroll_tap()
+                    elif text in ("point", "point screen"):
+                        sm.arm.point_screen()
+                    elif text == "bow":
+                        sm.arm.gentle_bow()
+                    elif text in ("stop", "quit"):
+                        sm.emergency_reset()
+                        stop_event.set()
+                        break
+    except Exception as e:
+        logger.debug(f"Voice listener exited: {e}")
 
 
 def run_voice_awards(manifest, audio_dir: str, model, audio: AudioPlayer, listen=None) -> None:
@@ -138,6 +274,7 @@ def print_hud(sm: ShowStateMachine) -> None:
     print("\n" + "-" * 64)
     print("  Controls: [SPACE / ENTER / CLICKER] Next Cue  |  [R] Replay  |  [Q / ESC] Quit")
     print("  Gestures: [W] Wave  |  [C] Clap  |  [D] Drumroll  |  [P] Point Screen  |  [B] Bow")
+    print("  Voice:    Say 'next award' / 'next'  |  'wave'  |  'clap'  |  'introduce'")
     print("-" * 64 + "\n")
 
 
@@ -183,22 +320,19 @@ def run_show_loop(
     backend: str = "rclpy",
     tts_engine: str = "auto",
     auto_advance: bool = False,
-    rehearse_delay: float = 1.5,
+    rehearse_delay: float = 1.0,
     voice_model=None,
     enable_sfx: bool = True,
     pulse_source: str | None = None,
+    mic_device: Optional[int] = None,
 ) -> None:
     manifest = load_manifest(manifest_path)
     audio = AudioPlayer(
         cache_dir=audio_dir,
         mock_audio=(dry_run and tts_engine == "mock"),
         tts_engine=tts_engine,
-        enable_sfx=enable_sfx and voice_model is None,
+        enable_sfx=enable_sfx,
     )
-    if voice_model is not None:
-        run_voice_awards(manifest, audio_dir, voice_model, audio,
-                         listen=partial(wait_for_cue, pulse_source=pulse_source))
-        return
     arm = ArmController(dry_run=dry_run, backend=backend)
 
     sm = ShowStateMachine(
@@ -210,6 +344,16 @@ def run_show_loop(
         debounce_sec=0.35,
     )
 
+    stop_event = threading.Event()
+    voice_thread = None
+    if voice_model is not None:
+        voice_thread = threading.Thread(
+            target=_voice_listener_thread,
+            args=(sm, voice_model, audio, stop_event, pulse_source, mic_device),
+            daemon=True,
+        )
+        voice_thread.start()
+
     print_hud(sm)
 
     if auto_advance:
@@ -219,13 +363,14 @@ def run_show_loop(
             sm.trigger_advance()
             print_hud(sm)
         logger.info("Auto-rehearsal complete!")
+        stop_event.set()
         arm.close()
         return
 
-    # Interactive Clicker / Keyboard Loop
+    # Interactive Clicker / Keyboard / Voice Loop
     try:
         is_tty = os.name == "posix" and sys.stdin.isatty()
-        while sm.current_phase != ShowPhase.FINISHED:
+        while sm.current_phase != ShowPhase.FINISHED and not stop_event.is_set():
             if is_tty:
                 key = read_interactive_key(timeout=0.2)
                 if not key:
@@ -253,7 +398,7 @@ def run_show_loop(
                 elif key == "b":  # Bow
                     arm.gentle_bow()
             else:
-                line = input("Press [ENTER/CLICKER] to advance cue, 'r' to replay, 'q' to quit: ").strip().lower()
+                line = input("Press [ENTER/CLICKER] or say 'next award' ('r' replay, 'q' quit): ").strip().lower()
                 if line == "q":
                     sm.emergency_reset()
                     break
@@ -269,6 +414,7 @@ def run_show_loop(
         sm.emergency_reset()
         print("\nShow stopped by operator.")
     finally:
+        stop_event.set()
         arm.close()
 
 
@@ -336,8 +482,39 @@ def run_diagnostics(test_name: str, dry_run: bool, backend: str, tts_engine: str
         finally:
             arm.close()
 
+    elif test_name == "mic":
+        model_path = find_default_voice_model()
+        if not model_path:
+            logger.warning("No Vosk speech model found on this system.")
+            return
+        try:
+            from vosk import Model, KaldiRecognizer
+            import sounddevice as sd
+            import json
+
+            logger.info(f"Loading Vosk model from: {model_path}")
+            model = Model(model_path)
+            rec = KaldiRecognizer(model, 16000, json.dumps(["next award", "next", "wave", "clap", "stop", "[unk]"]))
+            dev = find_working_mic_device()
+            dev_str = f"device {dev}" if dev is not None else "default mic"
+            logger.info(f"Listening to mic ({dev_str}). Speak 'next award', 'wave', etc. (listening for 5s)...")
+            with sd.RawInputStream(samplerate=16000, blocksize=4000, device=dev, dtype="int16", channels=1) as stream:
+                for _ in range(20):
+                    data, _ = stream.read(4000)
+                    if rec.AcceptWaveform(bytes(data)):
+                        res = json.loads(rec.Result())
+                        text = res.get("text", "")
+                        if text:
+                            logger.info(f"🎤 Heard: '{text}'")
+                final = json.loads(rec.FinalResult()).get("text", "")
+                if final:
+                    logger.info(f"🎤 Heard (final): '{final}'")
+            logger.info("Microphone test complete.")
+        except Exception as e:
+            logger.error(f"Microphone test error: {e}")
+
     else:
-        logger.error(f"Unknown test '{test_name}'. Available: tts, sfx, wave, gestures, buzzer, hardware")
+        logger.error(f"Unknown test '{test_name}'. Available: tts, sfx, wave, gestures, buzzer, hardware, mic")
 
 
 def main():
@@ -356,16 +533,17 @@ def main():
     parser.add_argument("--no-sfx", action="store_true", help="Disable sound effects")
     parser.add_argument("--auto-advance", action="store_true", help="Auto-advance cues for automated rehearsal/testing")
     parser.add_argument("--rehearse-delay", type=float, default=1.0, help="Delay between cues in auto-advance mode")
-    parser.add_argument("--voice-model", help='Path to unpacked English Vosk model; say "next award" to play each award')
+    parser.add_argument("--voice", dest="voice", action="store_true", default=None, help="Enable microphone voice control")
+    parser.add_argument("--no-voice", dest="voice", action="store_false", help="Disable microphone voice control")
+    parser.add_argument("--voice-model", help='Path to unpacked English Vosk model; say "next award" to advance')
+    parser.add_argument("--voice-rehearsal", action="store_true", help="Run audio-only voice rehearsal loop")
     microphone_options = parser.add_mutually_exclusive_group()
     microphone_options.add_argument("--mic-device", type=int, help="Input device number from python -m sounddevice")
     microphone_options.add_argument("--pulse-source", help='PulseAudio input source (use "default" on WSLg)')
-    parser.add_argument("--test", choices=["tts", "sfx", "wave", "gestures", "buzzer", "hardware"], help="Run a standalone hardware diagnostic test")
+    parser.add_argument("--test", choices=["tts", "sfx", "wave", "gestures", "buzzer", "hardware", "mic"], help="Run a standalone hardware diagnostic test")
     args = parser.parse_args()
-    if args.mic_device is not None and (not args.voice_model or args.mic_device < 0):
-        parser.error("--mic-device requires --voice-model and a nonnegative input device number")
-    if args.pulse_source is not None and (not args.voice_model or not shutil.which("ffmpeg")):
-        parser.error("--pulse-source requires --voice-model and ffmpeg")
+    if args.mic_device is not None and args.mic_device < 0:
+        parser.error("--mic-device requires a nonnegative input device number")
 
     is_live = bool(args.live or args.hardware)
     dry_run = not is_live
@@ -375,25 +553,34 @@ def main():
         return
 
     voice_model = None
-    if args.voice_model:
-        if is_live or args.auto_advance:
-            parser.error("--voice-model is for laptop rehearsal only; omit --live/--hardware and --auto-advance")
-        if args.audio_dir == default_audio_dir:
-            parser.error("Voice rehearsal requires --audio-dir pointing to prepared Piper speech")
-        try:
-            from vosk import Model
+    voice_enabled = args.voice if args.voice is not None else True
+    if voice_enabled and not args.auto_advance:
+        model_path = args.voice_model or find_default_voice_model()
+        if model_path and os.path.isdir(model_path):
+            try:
+                from vosk import Model
 
-            if args.pulse_source is None:
-                import sounddevice
+                if args.pulse_source is None:
+                    import sounddevice
+                    mic_dev = args.mic_device if args.mic_device is not None else find_working_mic_device()
+                    if mic_dev is not None:
+                        sounddevice.default.device = (mic_dev, sounddevice.default.device[1])
+                voice_model = Model(model_path)
+                logger.info(f"🎤 Voice recognition loaded from: {model_path}")
+            except Exception as e:
+                logger.warning(f"Voice recognition initialization failed ({e}). Proceeding without voice control.")
+        elif args.voice_model:
+            parser.error(f"Vosk model directory not found: {args.voice_model}")
 
-                if args.mic_device is not None:
-                    sounddevice.default.device = (args.mic_device, sounddevice.default.device[1])
-                sounddevice.check_input_settings(samplerate=16000, channels=1, dtype="int16")
-            voice_model = Model(args.voice_model)
-        except Exception as error:
-            parser.error(f"Cannot initialize voice rehearsal: {error}. "
-                         "For input-device errors, list devices with python -m sounddevice "
-                         "and select an input with --mic-device.")
+    if args.voice_rehearsal and voice_model:
+        run_voice_awards(
+            manifest=load_manifest(args.config),
+            audio_dir=args.audio_dir,
+            model=voice_model,
+            audio=AudioPlayer(cache_dir=args.audio_dir, mock_audio=dry_run, tts_engine=args.tts, enable_sfx=(not args.no_sfx)),
+            listen=partial(wait_for_cue, pulse_source=args.pulse_source),
+        )
+        return
 
     run_show_loop(
         manifest_path=args.config,
@@ -406,6 +593,7 @@ def main():
         voice_model=voice_model,
         enable_sfx=(not args.no_sfx),
         pulse_source=args.pulse_source,
+        mic_device=args.mic_device,
     )
 
 
